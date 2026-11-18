@@ -1602,6 +1602,36 @@ async fn handle_message_event(adapter: &FeishuAdapter, payload: &serde_json::Val
             });
             return Ok(());
         }
+        "merge_forward" => {
+            // The event only carries the fixed "Merged and Forwarded Message"
+            // placeholder; the sub-messages (and their images/files) live
+            // behind the message-detail API. Fetching and downloading them is
+            // a multi-second task, so emit from a spawned task like the other
+            // media branches.
+            let adapter = adapter.clone();
+            let Some(tx) = adapter.event_tx.read().await.clone() else {
+                tracing::warn!(
+                    "Feishu merge_forward {message_id_str} dropped: event channel not ready"
+                );
+                return Ok(());
+            };
+            let is_group = chat_type == "group";
+            let message_id = message_id_str.to_string();
+            tokio::spawn(async move {
+                let text = merged_forward_text(&adapter, &message_id).await;
+                let _ = tx.send(ImEvent {
+                    user_id,
+                    target,
+                    kind: ImEventKind::Text {
+                        text,
+                        is_mention: has_mention,
+                        is_group,
+                        message_id: Some(message_id),
+                    },
+                });
+            });
+            return Ok(());
+        }
         _ => {
             tracing::debug!("Skipping unknown msg_type: {msg_type}");
             return Ok(()); // skip audio, sticker, etc.
@@ -1987,6 +2017,175 @@ fn render_post_with_paths(post_text: &str, paths: &[Option<PathBuf>]) -> String 
     out
 }
 
+/// Describe one merged-forward sub-message as plain text for the agent.
+///
+/// Images and files are downloaded from the sub-message and saved under the
+/// atim dir, so the agent receives a path it can read — the same handoff the
+/// standalone attachment branches use.
+async fn merged_forward_item_text(
+    adapter: &FeishuAdapter,
+    merge_message_id: &str,
+    item: &serde_json::Value,
+) -> Option<String> {
+    let msg_type = item["msg_type"].as_str().unwrap_or("");
+    let content_str = item["body"]["content"].as_str().unwrap_or("{}");
+    let parsed: serde_json::Value = serde_json::from_str(content_str).unwrap_or_default();
+
+    match msg_type {
+        "text" => parsed["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string),
+        "image" => {
+            let key = parsed["image_key"].as_str().unwrap_or("");
+            if key.is_empty() {
+                return None;
+            }
+            // The resource API answers 234003 ("File not in msg") for a
+            // sub-message id; the merged message is the addressable handle
+            // for its sub-messages' resources.
+            match adapter
+                .download_message_resource(merge_message_id, key, "image")
+                .await
+            {
+                Ok(data) if !data.is_empty() => {
+                    match atim_core::images::save_inbound_image(&adapter.atim_dir, &data, "").await
+                    {
+                        Ok(path) => Some(format!("[image] {}", path.display())),
+                        Err(e) => {
+                            tracing::warn!("Merged-forward image {key} save failed: {e}");
+                            None
+                        }
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!("Merged-forward image {key} downloaded empty");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("Merged-forward image {key} download failed: {e}");
+                    None
+                }
+            }
+        }
+        "file" => {
+            let key = parsed["file_key"].as_str().unwrap_or("");
+            let name = parsed["file_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file");
+            if key.is_empty() {
+                return None;
+            }
+            match adapter
+                .download_message_resource(merge_message_id, key, "file")
+                .await
+            {
+                Ok(data) if !data.is_empty() => {
+                    match atim_core::files::save_inbound_file(&adapter.atim_dir, name, &data).await
+                    {
+                        Ok(path) => Some(format!(
+                            "[file] {} ({}, {} KB)",
+                            path.display(),
+                            name,
+                            data.len() / 1024
+                        )),
+                        Err(e) => {
+                            tracing::warn!("Merged-forward file {key} save failed: {e}");
+                            None
+                        }
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!("Merged-forward file {key} downloaded empty");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("Merged-forward file {key} download failed: {e}");
+                    None
+                }
+            }
+        }
+        "post" => {
+            // Rich text inside the record: same extraction as a standalone
+            // post, with the images pulled from the sub-message.
+            let post_obj = &parsed["post"];
+            let locale = if post_obj["zh_cn"].is_object() {
+                "zh_cn"
+            } else if post_obj["en_us"].is_object() {
+                "en_us"
+            } else {
+                ""
+            };
+            let post_content: Option<&serde_json::Value> = if !locale.is_empty() {
+                Some(&post_obj[locale])
+            } else if parsed["content"].is_array() {
+                Some(&parsed)
+            } else {
+                None
+            };
+            let (text, keys) = post_content.map(extract_post_content).unwrap_or_default();
+            let mut paths: Vec<Option<PathBuf>> = Vec::with_capacity(keys.len());
+            for key in &keys {
+                if key.is_empty() {
+                    paths.push(None);
+                    continue;
+                }
+                match adapter
+                    .download_message_resource(merge_message_id, key, "image")
+                    .await
+                {
+                    Ok(d) if !d.is_empty() => {
+                        paths.push(
+                            atim_core::images::save_inbound_image(&adapter.atim_dir, &d, "")
+                                .await
+                                .ok(),
+                        );
+                    }
+                    _ => paths.push(None),
+                }
+            }
+            let text = render_post_with_paths(&text, &paths);
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        "merge_forward" => None, // nested records are not expanded
+        other => Some(format!("[{other} message]")),
+    }
+}
+
+/// Render a merged-forward record as one prompt: every sub-message in order,
+/// with attachments referenced by their saved paths.
+async fn merged_forward_text(adapter: &FeishuAdapter, message_id: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    match adapter
+        .api_get(&format!("/im/v1/messages/{message_id}"))
+        .await
+    {
+        Ok(data) => {
+            for item in data["items"].as_array().into_iter().flatten() {
+                if item["msg_type"].as_str() == Some("merge_forward") {
+                    continue;
+                }
+                if let Some(text) = merged_forward_item_text(adapter, message_id, item).await {
+                    if !text.trim().is_empty() {
+                        lines.push(text);
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::warn!("Merged-forward {message_id} fetch failed: {e}"),
+    }
+    if lines.is_empty() {
+        return format!("[merged forward message {message_id}] (no readable content)");
+    }
+    format!("[merged forward message]\n{}", lines.join("\n"))
+}
+
 #[cfg(test)]
 fn extract_post_content_text(content: &serde_json::Value) -> String {
     extract_post_content(content).0
@@ -2203,6 +2402,58 @@ mod tests {
         assert_eq!(
             keys,
             vec!["img_1".to_string(), "img_2".to_string(), String::new()]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merged_forward_item_text_handles_plain_content() {
+        let dir = std::env::temp_dir().join(format!("atim-merge-test-{}", std::process::id()));
+        let adapter = FeishuAdapter::new("app".into(), "secret".into(), dir);
+
+        let text = serde_json::json!({
+            "msg_type": "text",
+            "message_id": "om_sub",
+            "body": {"content": "{\"text\":\"  hello  \"}"}
+        });
+        assert_eq!(
+            merged_forward_item_text(&adapter, "om_merge", &text)
+                .await
+                .as_deref(),
+            Some("hello")
+        );
+
+        let empty = serde_json::json!({
+            "msg_type": "text",
+            "message_id": "om_sub",
+            "body": {"content": "{\"text\":\"   \"}"}
+        });
+        assert_eq!(
+            merged_forward_item_text(&adapter, "om_merge", &empty).await,
+            None
+        );
+
+        // Types we cannot render still leave a trace in the prompt.
+        let sticker = serde_json::json!({
+            "msg_type": "sticker",
+            "message_id": "om_sub",
+            "body": {"content": "{}"}
+        });
+        assert_eq!(
+            merged_forward_item_text(&adapter, "om_merge", &sticker)
+                .await
+                .as_deref(),
+            Some("[sticker message]")
+        );
+
+        // Nested records are not expanded.
+        let nested = serde_json::json!({
+            "msg_type": "merge_forward",
+            "message_id": "om_sub",
+            "body": {"content": "{}"}
+        });
+        assert_eq!(
+            merged_forward_item_text(&adapter, "om_merge", &nested).await,
+            None
         );
     }
 
