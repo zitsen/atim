@@ -720,8 +720,31 @@ impl SessionMonitor {
                         |_| Ok(()),
                     )
                     .is_ok();
+                // 2.4 moved the assistant text out of `session_message.data`
+                // (`content` is empty) into the `session_part` rows. Older 2.x
+                // builds kept it inline, so support both shapes.
+                let has_parts = db
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'",
+                        [],
+                        |_| Ok(()),
+                    )
+                    .is_ok();
 
-                let sql = if has_v2 {
+                let sql = if has_v2 && has_parts {
+                    format!(
+                        "SELECT sp.message_id || ':' || sp.ordinal, sp.session_id,
+                                json_extract(sp.data, '$.text'), sp.time_updated
+                         FROM session_part sp
+                         JOIN session_message sm ON sm.id = sp.message_id
+                         WHERE sp.time_updated > ?1
+                           AND sp.session_id IN ({placeholders})
+                           AND sp.type = 'text'
+                           AND sm.type = 'assistant'
+                           AND json_extract(sm.data, '$.time.completed') IS NOT NULL
+                         ORDER BY sp.time_updated ASC"
+                    )
+                } else if has_v2 {
                     format!(
                         "SELECT sm.id, sm.session_id, sm.data, sm.time_updated
                          FROM session_message sm
@@ -754,7 +777,7 @@ impl SessionMonitor {
                 let param_refs: Vec<&dyn rusqlite::types::ToSql> =
                     params.iter().map(|p| p.as_ref()).collect();
 
-                let rows: Vec<(String, String, String, i64)> = if has_v2 {
+                let rows: Vec<(String, String, String, i64)> = if has_v2 && !has_parts {
                     let mapped = stmt
                         .query_map(param_refs.as_slice(), |row| {
                             let data: String = row.get(2)?;
