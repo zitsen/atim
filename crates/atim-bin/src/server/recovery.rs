@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use atim_core::agent::types::AgentHandle;
 use atim_core::error::Result;
 use atim_core::message::{MessageId, MessageTarget, WindowId};
 use atim_core::session::{ChatBinding, WindowBinding};
@@ -402,14 +403,24 @@ impl super::Server {
                 tracing::warn!("[recover] Failed to save session_map (new): {e}");
             }
             // A resumed OpenCode session keeps producing parts in the same
-            // session id. Register it in the monitor's watch list instead of
-            // removing it, otherwise its replies are never delivered.
-            self.byte_offsets
-                .lock()
-                .await
-                .insert(new_session_id.clone(), 0);
-            if let Err(e) = self.state_mgr.upsert_offset(&new_session_id, 0).await {
-                tracing::warn!("[recover] Failed to register offset: {e}");
+            // session id and has no JSONL for the monitor to discover, so it
+            // must stay in the watch list. A resumed JSONL session already has
+            // a full log, though: dropping its offset lets the monitor re-seed
+            // it to the file length, whereas registering 0 would replay the
+            // entire transcript into the chat.
+            if resolve_jsonl(&new_session_id).await.is_some() {
+                if let Err(e) = self.state_mgr.remove_offset(&new_session_id).await {
+                    tracing::warn!("[recover] Failed to remove offset: {e}");
+                }
+                self.byte_offsets.lock().await.remove(&new_session_id);
+            } else {
+                self.byte_offsets
+                    .lock()
+                    .await
+                    .insert(new_session_id.clone(), 0);
+                if let Err(e) = self.state_mgr.upsert_offset(&new_session_id, 0).await {
+                    tracing::warn!("[recover] Failed to register offset: {e}");
+                }
             }
         }
 
@@ -769,6 +780,51 @@ impl super::Server {
         tracing::error!(
             "[send] message to window {} still unsubmitted after 3 retries",
             window_id.0
+        );
+    }
+
+    /// Wait until a freshly launched TUI shows one of the agent's input-ready
+    /// markers.
+    ///
+    /// Some TUIs (OpenCode) paint a splash screen seconds before they start
+    /// reading keystrokes and silently drop anything typed in between — the
+    /// generic pane-stability wait returns too early. Agents without markers
+    /// skip the wait.
+    pub(super) async fn wait_for_input_ready(
+        &self,
+        window_id: &WindowId,
+        agent: &AgentHandle,
+        timeout: Duration,
+    ) {
+        let markers = agent.input_ready_markers();
+        if markers.is_empty() {
+            return;
+        }
+
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
+        while tokio::time::Instant::now() < deadline {
+            let pane = self
+                .tmux_mgr
+                .capture_pane(window_id)
+                .await
+                .unwrap_or_default();
+            if markers.iter().any(|marker| pane.contains(marker)) {
+                tracing::info!(
+                    "Agent '{}' TUI ready in window {} after {:?}",
+                    agent.name(),
+                    window_id.0,
+                    started.elapsed(),
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tracing::warn!(
+            "Agent '{}' TUI in window {} showed no ready marker within {:?}; sending anyway",
+            agent.name(),
+            window_id.0,
+            timeout
         );
     }
 

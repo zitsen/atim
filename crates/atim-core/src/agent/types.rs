@@ -69,6 +69,12 @@ impl AgentHandle {
     pub fn supports_sessions(&self) -> bool {
         self.inner.supports_sessions()
     }
+    pub fn session_exists_before_first_prompt(&self) -> bool {
+        self.inner.session_exists_before_first_prompt()
+    }
+    pub fn input_ready_markers(&self) -> &'static [&'static str] {
+        self.inner.input_ready_markers()
+    }
     pub fn has_session_start_hook(&self) -> bool {
         self.inner.has_session_start_hook()
     }

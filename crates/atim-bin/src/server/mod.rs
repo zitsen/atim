@@ -87,6 +87,9 @@ pub type TerminalMgr = Arc<dyn TerminalManager>;
 /// (user_id, thread_id, created_at). Created_at enables stale-token cleanup.
 type CallbackCtx = (i64, i64, std::time::Instant);
 
+/// Inbound messages awaiting a real assistant answer, per session.
+type PendingReactions = HashMap<String, Vec<(MessageTarget, String)>>;
+
 /// A forum topic that answered the existence probe as gone.
 pub struct DeletedTopic {
     chat_id: i64,
@@ -147,7 +150,7 @@ pub struct Server {
     /// session_id -> [(chat target, message_id)]. The receipt reaction is
     /// swapped to DONE when the answer is delivered, not when the text is
     /// merely typed into the agent terminal.
-    pub pending_reactions: Arc<Mutex<HashMap<String, Vec<(MessageTarget, String)>>>>,
+    pub pending_reactions: Arc<Mutex<PendingReactions>>,
     /// Callback context tokens for validating inline keyboard callbacks.
     /// Stores (user_id, thread_id, created_at) for each callback token.
     pub callback_contexts: Arc<Mutex<HashMap<String, CallbackCtx>>>,
@@ -2756,11 +2759,11 @@ impl Server {
             return Ok(());
         }
 
-        // If user has an active directory browsing session, use `z` for text-based navigation.
-        // If zoxide doesn't match, return early with feedback rather than falling through
-        // to the no-binding flow (which would show the agent picker again).
+        // An active picker of any kind (directory browser, session picker,
+        // window picker) owns plain text: use it for `z`/path navigation.
+        // Falling through to the no-binding flow would overwrite the pending
+        // chat message with the navigation text.
         if let Some(browser_state) = self.browser.get_state(user_id).await
-            && browser_state.mode == crate::browser::BrowserMode::Browsing
             && !text.trim().is_empty()
         {
             let trimmed = text.trim();
@@ -2796,13 +2799,24 @@ impl Server {
                         let _ = self
                             .send_browser_keyboard(&target, user_id, thread_id, None)
                             .await;
-                    } else {
+                    } else if browser_state.mode == crate::browser::BrowserMode::Browsing {
                         let _ = self
                             .im_adapter
                             .send_message(
                                 &target,
                                 &format!(
                                     "No zoxide match for '{}'. Use the directory buttons to navigate, or try a different name.",
+                                    trimmed,
+                                ),
+                            )
+                            .await;
+                    } else {
+                        let _ = self
+                            .im_adapter
+                            .send_message(
+                                &target,
+                                &format!(
+                                    "Use the card buttons to pick a session, or type a directory path to navigate (got '{}').",
                                     trimmed,
                                 ),
                             )
@@ -3913,15 +3927,11 @@ impl Server {
                     .await;
 
                 // Scan the current directory for sessions of the agent that
-                // will actually be launched (not always Claude Code).
-                let default_agent = self
-                    .config
-                    .agent_registry
-                    .get(&self.config.default_agent)
-                    .cloned()
-                    .unwrap_or_else(|| self.config.agent_registry.default().clone());
-                let sessions =
-                    browser::scan_agent_sessions(&default_agent, &state.current_path);
+                // will actually be launched (not always Claude Code). Peek at
+                // the pending selection: consuming it here would make the
+                // subsequent launch fall back to the configured default.
+                let agent = self.peek_agent(user_id, thread_id).await;
+                let sessions = browser::scan_agent_sessions(&agent, &state.current_path);
                 if sessions.is_empty() {
                     // No existing sessions — create new directly
                     let key = (target.chat_id.0, thread_id);
@@ -4323,11 +4333,9 @@ impl Server {
                 let known = std::collections::HashSet::new();
                 let deadline = std::time::Instant::now() + timeout;
                 loop {
-                    if let Ok(Some(sid)) = agent.discover_session(
-                        &cwd,
-                        &known,
-                        std::time::SystemTime::now(),
-                    ) {
+                    if let Ok(Some(sid)) =
+                        agent.discover_session(&cwd, &known, std::time::SystemTime::now())
+                    {
                         tracing::info!(
                             "[resolve_session_id] opencode session from DB for window {window_id}: {sid}"
                         );
@@ -4380,6 +4388,19 @@ impl Server {
     async fn resolve_agent(&self, user_id: i64, thread_id: i64) -> AgentHandle {
         let key = (user_id, thread_id);
         let name = self.pending_agents.lock().await.remove(&key);
+        name.as_deref()
+            .and_then(|n| self.config.agent_registry.get(n))
+            .or_else(|| self.config.agent_registry.get(&self.config.default_agent))
+            .unwrap_or_else(|| self.config.agent_registry.default())
+            .clone()
+    }
+
+    /// The agent a launch would use, without consuming the one-time pending
+    /// selection. Used where the agent is only inspected (e.g. the session
+    /// picker) and the selection must survive for the actual launch.
+    async fn peek_agent(&self, user_id: i64, thread_id: i64) -> AgentHandle {
+        let key = (user_id, thread_id);
+        let name = self.pending_agents.lock().await.get(&key).cloned();
         name.as_deref()
             .and_then(|n| self.config.agent_registry.get(n))
             .or_else(|| self.config.agent_registry.get(&self.config.default_agent))
@@ -4505,12 +4526,84 @@ impl Server {
             })
             .await?;
 
-        // Resolve session_id FIRST via /status so the monitor can track
-        // responses. Sending /status before the user's message avoids the
-        // case where the message lands in the input box while the /status
-        // modal is still open (which would consume Enter as "dismiss" rather
-        // than "submit").
-        if let Some(sid) = self.resolve_session_id(&wid, Duration::from_secs(15)).await {
+        // Resolve the session so the monitor can track responses. Claude Code
+        // reports it through `/status`, so that query runs before the user's
+        // message is forwarded — otherwise the open status modal consumes the
+        // message's Enter. OpenCode only creates a session when the first
+        // prompt arrives (and its status popup carries no session id), so for
+        // it the prompt goes first and the session is read from its store.
+        let deferred = !agent.session_exists_before_first_prompt() && !_initial_text.is_empty();
+        let mut initial_sent = false;
+        let resolved_sid = if !deferred {
+            self.resolve_session_id(&wid, Duration::from_secs(15)).await
+        } else {
+            let known: std::collections::HashSet<String> = agent
+                .scan_sessions(cwd)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            tracing::info!(
+                "[create] deferred session setup: agent={} window={wid} text_len={} known_sessions={}",
+                agent.name(),
+                _initial_text.len(),
+                known.len(),
+            );
+            // The TUI can still be initializing and drop keystrokes typed
+            // before it starts reading them.
+            self.wait_for_input_ready(&window_id, &agent, Duration::from_secs(15))
+                .await;
+            self.send_text_to_agent(&window_id, _initial_text, false)
+                .await?;
+            tracing::info!(
+                "[create] first prompt sent to {} window {wid}",
+                agent.name()
+            );
+            self.pending_messages
+                .lock()
+                .await
+                .remove(&(user_id, thread_id));
+            initial_sent = true;
+            let mut sid = self
+                .resolve_session_id_from_store(
+                    &wid,
+                    &cwd_str,
+                    &agent,
+                    &known,
+                    Duration::from_secs(8),
+                )
+                .await;
+            if sid.is_none() {
+                // No session means the burst never reached the prompt (the
+                // first one is sometimes swallowed even after the ready
+                // marker), so sending it again cannot duplicate a prompt.
+                tracing::warn!(
+                    "[create] {} recorded no session after the first prompt; re-sending once",
+                    agent.name()
+                );
+                self.send_text_to_agent(&window_id, _initial_text, false)
+                    .await?;
+                sid = self
+                    .resolve_session_id_from_store(
+                        &wid,
+                        &cwd_str,
+                        &agent,
+                        &known,
+                        Duration::from_secs(20),
+                    )
+                    .await;
+            }
+            sid
+        };
+
+        if let Some(sid) = resolved_sid {
+            self.state_mgr
+                .upsert_session(&SessionInfo {
+                    session_id: sid.clone(),
+                    cwd: cwd_str.clone(),
+                    agent_type: agent.name().to_string(),
+                })
+                .await?;
             self.state_mgr
                 .upsert_window_binding(&WindowBinding {
                     window_id: wid.clone(),
@@ -4529,12 +4622,38 @@ impl Server {
                     display_name: window_name.to_string(),
                     group_chat_id: None,
                     topic_name: topic_name.map(String::from),
-                    session_id: sid,
+                    session_id: sid.clone(),
                     reply_at_only: false,
                 })
                 .await?;
+
+            // A session discovered from the agent's own store (OpenCode) has
+            // no JSONL for the monitor to discover; it only polls sessions
+            // already registered here, so register the offset explicitly.
+            if deferred {
+                let needs_offset = {
+                    let mut offsets = self.byte_offsets.lock().await;
+                    if offsets.contains_key(&sid) {
+                        false
+                    } else {
+                        offsets.insert(sid.clone(), 0);
+                        true
+                    }
+                };
+                if needs_offset {
+                    self.state_mgr.upsert_offset(&sid, 0).await?;
+                }
+            }
+            if let Ok(mut map) = self.state_mgr.load_session_map().await
+                && map.get(&wid).map(String::as_str) != Some(sid.as_str())
+            {
+                map.insert(wid.clone(), sid.clone());
+                if let Err(e) = self.state_mgr.save_session_map(&map).await {
+                    tracing::warn!("[create] Failed to save session_map: {e}");
+                }
+            }
         } else if agent.supports_sessions() && agent.name() != "copilot" {
-            if !_initial_text.is_empty() {
+            if !initial_sent && !_initial_text.is_empty() {
                 self.pending_messages
                     .lock()
                     .await
@@ -4554,13 +4673,18 @@ impl Server {
             .im_adapter
             .send_message(
                 target,
-                "✅ Session ready! Send your message to start chatting.",
+                if initial_sent {
+                    "✅ Session ready!"
+                } else {
+                    "✅ Session ready! Send your message to start chatting."
+                },
             )
             .await;
 
         // Forward the user's pending message to the agent.
-        // Some agents (Copilot) need the message to create a session.
-        if !_initial_text.is_empty() {
+        // Some agents (Copilot) need the message to create a session; agents
+        // resolved after their first prompt have already received it.
+        if !initial_sent && !_initial_text.is_empty() {
             let is_copilot = agent.name() == "copilot";
             self.send_text_to_agent(&window_id, _initial_text, is_copilot)
                 .await?;
@@ -4571,6 +4695,40 @@ impl Server {
         }
 
         Ok(())
+    }
+
+    /// Wait for an agent that creates its session on the first prompt
+    /// (OpenCode) to record it, then return the session id.
+    ///
+    /// `known` holds the sessions that already existed in the directory before
+    /// the prompt was sent, so an older session in the same directory is never
+    /// mistaken for the one just created.
+    async fn resolve_session_id_from_store(
+        &self,
+        window_id: &str,
+        cwd: &str,
+        agent: &AgentHandle,
+        known: &std::collections::HashSet<String>,
+        timeout: Duration,
+    ) -> Option<String> {
+        tracing::info!(
+            "Waiting for {} to record a session for window {window_id} (cwd={cwd}, known={})",
+            agent.name(),
+            known.len(),
+        );
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(sid)) = agent.discover_session(cwd, known, std::time::SystemTime::now())
+            {
+                tracing::info!(
+                    "Discovered session {sid} for window {window_id} in the agent store"
+                );
+                return Some(sid);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tracing::warn!("No session appeared in the agent store for window {window_id}");
+        None
     }
 
     /// Create a new tmux window and resume an existing Claude session.
@@ -5923,12 +6081,7 @@ impl Server {
                 if !form.is_question() || form.fields.len() != 1 {
                     continue;
                 }
-                if self
-                    .opencode_forms_seen
-                    .lock()
-                    .await
-                    .contains(&form.id)
-                {
+                if self.opencode_forms_seen.lock().await.contains(&form.id) {
                     continue;
                 }
                 let target = MessageTarget {
@@ -5963,10 +6116,7 @@ impl Server {
             if wb.agent_type != "opencode" || wb.session_id.is_empty() {
                 continue;
             }
-            for request in permissions
-                .iter()
-                .filter(|p| p.session_id == wb.session_id)
-            {
+            for request in permissions.iter().filter(|p| p.session_id == wb.session_id) {
                 let key = format!("perm:{}", request.id);
                 if self.opencode_forms_seen.lock().await.contains(&key) {
                     continue;

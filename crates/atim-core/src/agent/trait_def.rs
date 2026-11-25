@@ -133,6 +133,26 @@ pub trait Agent: Send + Sync {
         false
     }
 
+    /// Whether a session exists as soon as the TUI starts.
+    ///
+    /// Claude Code-compatible agents expose their session before any prompt is
+    /// sent (`/status` reports it). OpenCode creates a session only when it
+    /// receives the first prompt, and its status popup carries no session id,
+    /// so callers must forward the prompt and discover the session afterwards.
+    fn session_exists_before_first_prompt(&self) -> bool {
+        true
+    }
+
+    /// Pane substrings that indicate the TUI is ready to accept input.
+    ///
+    /// Some TUIs render a splash screen long before they start reading
+    /// keystrokes and silently drop anything typed in between. Callers that
+    /// type into a freshly launched TUI wait for one of these markers first.
+    /// An empty list means the agent has no specific readiness signal.
+    fn input_ready_markers(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether this agent uses a session-start hook.
     fn has_session_start_hook(&self) -> bool {
         false

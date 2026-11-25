@@ -10,6 +10,24 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+/// Shared HTTP client for the local OpenCode service.
+///
+/// The service is local, so the timeouts only need to catch a hung process:
+/// without them an unresponsive service blocks the caller — which can be a
+/// chat's inbound lane — indefinitely.
+fn http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FormOption {
     pub value: String,
@@ -138,7 +156,7 @@ pub async fn list_forms(session_id: &str) -> Vec<FormInfo> {
     let Some((url, password)) = endpoint().await else {
         return Vec::new();
     };
-    let client = reqwest::Client::new();
+    let client = http_client();
     let request = client
         .get(format!("{url}/api/session/{session_id}/form"))
         .basic_auth("opencode", Some(&password));
@@ -172,7 +190,7 @@ pub async fn reply_form(
     let body = ReplyBody {
         answer: HashMap::from([(field_key.to_string(), value.to_string())]),
     };
-    let response = reqwest::Client::new()
+    let response = http_client()
         .post(format!(
             "{url}/api/session/{session_id}/form/{form_id}/reply"
         ))
@@ -200,7 +218,7 @@ pub async fn list_permissions() -> Vec<PermissionRequest> {
     let Some((url, password)) = endpoint().await else {
         return Vec::new();
     };
-    let response = reqwest::Client::new()
+    let response = http_client()
         .get(format!("{url}/api/permission/request"))
         .basic_auth("opencode", Some(&password))
         .send()
@@ -236,7 +254,7 @@ pub async fn reply_permission(
         decision: decision.to_string(),
         message: None,
     };
-    let response = reqwest::Client::new()
+    let response = http_client()
         .post(format!(
             "{url}/api/session/{session_id}/permission/{request_id}/reply"
         ))

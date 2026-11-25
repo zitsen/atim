@@ -34,6 +34,18 @@ impl Agent for OpenCodeAgent {
         true
     }
 
+    /// OpenCode creates a session only when the first prompt arrives; the
+    /// `/status` popup reports the model and mode, never the session id.
+    fn session_exists_before_first_prompt(&self) -> bool {
+        false
+    }
+
+    /// The footer shortcut hint appears once the TUI has finished
+    /// initializing; keystrokes sent before that are dropped.
+    fn input_ready_markers(&self) -> &'static [&'static str] {
+        &["ctrl+p commands"]
+    }
+
     /// OpenCode keeps sessions in its own SQLite database; the monitor reads
     /// that for delivery and discovery, so from atim's perspective it is a
     /// structured-log agent (not pane-capture).
@@ -251,6 +263,20 @@ mod tests {
     fn test_sessions_are_supported() {
         assert!(OpenCodeAgent.supports_sessions());
         assert_eq!(OpenCodeAgent.output_source(), OutputSource::JsonlFiles);
+    }
+
+    #[test]
+    fn test_session_is_created_by_the_first_prompt() {
+        // The status popup reports the model and mode, never a session id, and
+        // no session row exists until the first prompt is submitted.
+        assert!(!OpenCodeAgent.session_exists_before_first_prompt());
+    }
+
+    #[test]
+    fn test_input_ready_marker_is_the_footer_hint() {
+        // The TUI drops keystrokes typed before the footer shortcut hint is
+        // painted (~5s after launch), so callers wait for this marker.
+        assert_eq!(OpenCodeAgent.input_ready_markers(), &["ctrl+p commands"]);
     }
 
     #[test]

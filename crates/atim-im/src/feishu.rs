@@ -2171,10 +2171,10 @@ async fn merged_forward_text(adapter: &FeishuAdapter, message_id: &str) -> Strin
                 if item["msg_type"].as_str() == Some("merge_forward") {
                     continue;
                 }
-                if let Some(text) = merged_forward_item_text(adapter, message_id, item).await {
-                    if !text.trim().is_empty() {
-                        lines.push(text);
-                    }
+                if let Some(text) = merged_forward_item_text(adapter, message_id, item).await
+                    && !text.trim().is_empty()
+                {
+                    lines.push(text);
                 }
             }
         }

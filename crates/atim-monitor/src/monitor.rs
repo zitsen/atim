@@ -45,9 +45,13 @@ async fn newest_part_time() -> Option<i64> {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .ok()?;
+        // `session_v2` marks the 2.x schema. Do NOT key off
+        // `session_message`: 1.x already ships that table (empty and unused),
+        // so its presence would send 1.x readers down the v2 query path and
+        // silently stop delivering replies.
         let has_v2 = db
             .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_message'",
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_v2'",
                 [],
                 |_| Ok(()),
             )
@@ -707,9 +711,11 @@ impl SessionMonitor {
                     .collect::<Vec<_>>()
                     .join(",");
 
+                // Same 2.x marker as `newest_part_time` / the session table
+                // lookup: 1.x also has an empty `session_message` table.
                 let has_v2 = db
                     .query_row(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_message'",
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_v2'",
                         [],
                         |_| Ok(()),
                     )
@@ -762,9 +768,7 @@ impl SessionMonitor {
                                                 p.get("type").and_then(|t| t.as_str())
                                                     == Some("text")
                                             })
-                                            .filter_map(|p| {
-                                                p.get("text").and_then(|t| t.as_str())
-                                            })
+                                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                                             .collect::<Vec<_>>()
                                             .join("\n\n")
                                     })
