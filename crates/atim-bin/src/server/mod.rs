@@ -38,10 +38,14 @@ type UserTriple = (i64, i64);
 /// State for a multi-question AskUserQuestion flow.
 #[allow(dead_code)]
 pub struct PendingAskQuestions {
-    /// Remaining questions to ask (JSON array elements).
+    /// The question whose card is currently on screen.
+    current: serde_json::Value,
+    /// Remaining questions after the current one.
     questions: Vec<serde_json::Value>,
     /// Answers collected so far: question_text -> selected_label.
     answers: Vec<(String, String)>,
+    /// Total number of questions in this flow, for card numbering.
+    total: usize,
     /// The target to send cards to.
     target: MessageTarget,
 }
@@ -3625,14 +3629,17 @@ impl Server {
         let thread_id = target.thread_id.map(|t| t.0).unwrap_or(0);
         let key = (user_id, thread_id);
 
-        let first_card = Self::build_question_card(&questions[0], 0, questions.len());
+        let total = questions.len();
+        let first_card = Self::build_question_card(&questions[0], 0, total);
         let mid = self.im_adapter.send_card(target, &first_card).await?;
 
         self.pending_ask_questions.lock().await.insert(
             key,
             PendingAskQuestions {
+                current: questions[0].clone(),
                 questions: questions[1..].to_vec(),
                 answers: vec![],
+                total,
                 target: target.clone(),
             },
         );
@@ -5182,67 +5189,72 @@ impl Server {
                     })
                 };
 
-                // Send selection to terminal: press number key
+                // Drive the TUI with the same key sequence as a single-question
+                // card: move the cursor onto the option, then Enter. Typing the
+                // option number into the dialog dismisses it instead.
                 if let Some(ref wid) = window_id {
-                    let num_key = format!("{}", oi + 1);
+                    let select_data = format!("ui:select:{oi}");
                     tracing::info!(
-                        "[ui:answer] sending key '{}' to window {} (option {})",
-                        num_key,
-                        wid.0,
-                        oi + 1
+                        "[ui:answer] selecting option {} in window {}",
+                        oi + 1,
+                        wid.0
                     );
-                    let _ = self.tmux_mgr.send_line(wid, &num_key).await;
-                    // Capture pane after sending to verify
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    if let Ok(pane) = self.tmux_mgr.capture_pane(wid).await {
-                        let clean = strip_ansi(&pane);
-                        let preview: String = clean.chars().take(200).collect();
-                        tracing::info!("[ui:answer] pane after key: {:?}", preview);
-                    }
+                    let _ = handle_ui_callback(&self.tmux_mgr, &wid.0, &select_data).await;
                 } else {
                     tracing::warn!("[ui:answer] no window_id found for user={user_id}");
                 }
 
                 let mut pending_map = self.pending_ask_questions.lock().await;
                 if let Some(mut pending) = pending_map.remove(&key) {
-                    // Record the answer
-                    if let Some(q) = pending.questions.first() {
-                        let q_text = q["question"].as_str().unwrap_or("").to_string();
-                        let label = q["options"]
+                    // The visible card belongs to `current`; a click on a stale
+                    // card (older cards stay visible when recall is disabled)
+                    // must not be recorded.
+                    let expected_qi = pending.answers.len();
+                    if qi != expected_qi {
+                        tracing::warn!(
+                            "[ui:answer] stale card qi={qi} (expected {expected_qi}); ignoring"
+                        );
+                        pending_map.insert(key, pending);
+                    } else {
+                        let q_text = pending.current["question"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let label = pending.current["options"]
                             .as_array()
                             .and_then(|opts| opts.get(oi))
                             .and_then(|opt| opt["label"].as_str())
                             .unwrap_or("?")
                             .to_string();
                         pending.answers.push((q_text, label));
-                    }
 
-                    if pending.questions.is_empty() {
-                        // All questions answered — delete old card, send summary with buttons
-                        let mut summary = String::from("**Answers:**\n");
-                        for (q, a) in &pending.answers {
-                            summary.push_str(&format!("- {}: **{}**\n", q, a));
+                        if pending.questions.is_empty() {
+                            // All questions answered — send summary with buttons
+                            let mut summary = String::from("**Answers:**\n");
+                            for (q, a) in &pending.answers {
+                                summary.push_str(&format!("- {}: **{}**\n", q, a));
+                            }
+                            let card = Card::builder()
+                                .header("📝 Answers", "green")
+                                .markdown(summary)
+                                .actions_equal(vec![
+                                    CardButton::primary("✅ Submit", "ui:enter"),
+                                    CardButton::danger("✖ Cancel", "ui:esc"),
+                                ])
+                                .build();
+                            let _ = self.im_adapter.delete_message(&target, &msg_id).await;
+                            let _ = self.im_adapter.send_card(&target, &card).await;
+                        } else {
+                            // More questions: send the next card.
+                            let next_q = pending.questions.remove(0);
+                            let qi_current = pending.answers.len();
+                            let card =
+                                Self::build_question_card(&next_q, qi_current, pending.total);
+                            let _ = self.im_adapter.delete_message(&target, &msg_id).await;
+                            let _new_mid = self.im_adapter.send_card(&target, &card).await?;
+                            pending.current = next_q;
+                            pending_map.insert(key, pending);
                         }
-                        let card = Card::builder()
-                            .header("📝 Answers", "green")
-                            .markdown(summary)
-                            .actions_equal(vec![
-                                CardButton::primary("✅ Submit", "ui:enter"),
-                                CardButton::danger("✖ Cancel", "ui:esc"),
-                            ])
-                            .build();
-                        let _ = self.im_adapter.delete_message(&target, &msg_id).await;
-                        let _ = self.im_adapter.send_card(&target, &card).await;
-                    } else {
-                        // More questions: delete old card, send new one
-                        let next_q = pending.questions.remove(0);
-                        let total = pending.answers.len() + pending.questions.len() + 1;
-                        let qi_current = pending.answers.len();
-                        let card = Self::build_question_card(&next_q, qi_current, total);
-                        let _ = self.im_adapter.delete_message(&target, &msg_id).await;
-                        let _new_mid = self.im_adapter.send_card(&target, &card).await?;
-                        // Re-insert with remaining questions
-                        pending_map.insert(key, pending);
                     }
                 } else {
                     // No pending questions — treat as regular ui:select
@@ -5260,7 +5272,7 @@ impl Server {
                         })
                         .map(|wb| &wb.window_id)
                     {
-                        let select_data = format!("ui:select:{}", parts.get(2).unwrap_or(&"0"));
+                        let select_data = format!("ui:select:{}", parts.get(1).unwrap_or(&"0"));
                         let _ = handle_ui_callback(&self.tmux_mgr, wid, &select_data).await;
                     }
                 }
