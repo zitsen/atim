@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
 use crate::browser;
-use crate::browser::{BrowserMode, DirectoryBrowser};
+use crate::browser::{BrowserKey, BrowserMode, DirectoryBrowser};
 
 mod opencode_forms;
 mod recovery;
@@ -2767,13 +2767,18 @@ impl Server {
         // window picker) owns plain text: use it for `z`/path navigation.
         // Falling through to the no-binding flow would overwrite the pending
         // chat message with the navigation text.
-        if let Some(browser_state) = self.browser.get_state(user_id).await
+        //
+        // The picker is scoped to the conversation it was opened in: a
+        // pending new-session picker must not intercept messages the user
+        // sends to the sessions bound to their other chats.
+        let picker_key = browser_key(user_id, &target, thread_id_val);
+        if let Some(browser_state) = self.browser.get_state(picker_key).await
             && !text.trim().is_empty()
         {
             let trimmed = text.trim();
             match zoxide_query(trimmed).await {
                 Ok(Some(matched_path)) if matched_path.is_dir() => {
-                    self.browser.navigate_to(user_id, &matched_path).await;
+                    self.browser.navigate_to(picker_key, &matched_path).await;
                     let thread_id = target.thread_id.map(|t| t.0).unwrap_or(0);
                     let _ = self
                         .send_browser_keyboard(&target, user_id, thread_id, None)
@@ -2798,7 +2803,7 @@ impl Server {
                     // Try resolving as a filesystem path
                     let path = Path::new(trimmed);
                     if path.is_absolute() && path.is_dir() {
-                        self.browser.navigate_to(user_id, path).await;
+                        self.browser.navigate_to(picker_key, path).await;
                         let thread_id = target.thread_id.map(|t| t.0).unwrap_or(0);
                         let _ = self
                             .send_browser_keyboard(&target, user_id, thread_id, None)
@@ -2960,7 +2965,7 @@ impl Server {
             // - window repurposed (exists but has a different name)
             // - no window_binding found (window_id_str is empty)
             // Clear any stale browser state — user is chatting with a bound agent.
-            self.browser.end_session(user_id).await;
+            self.browser.end_session(picker_key).await;
             if let Some(real_wid) = self.find_window_by_name(&binding.display_name).await {
                 tracing::info!(
                     "[handle_text_message] Resolved binding '{}' to live window {} (was {})",
@@ -3484,7 +3489,9 @@ impl Server {
     ) -> Result<()> {
         let start_path = self.config.start_path();
 
-        self.browser.start_browsing(user_id, &start_path).await;
+        self.browser
+            .start_browsing(browser_key(user_id, target, thread_id), &start_path)
+            .await;
         let _ = self
             .send_browser_keyboard(target, user_id, thread_id, None)
             .await;
@@ -3585,10 +3592,11 @@ impl Server {
         thread_id: i64,
     ) -> Result<()> {
         let start_path = self.config.start_path();
+        let bkey = browser_key(user_id, target, thread_id);
 
-        self.browser.start_browsing(user_id, &start_path).await;
+        self.browser.start_browsing(bkey, &start_path).await;
         self.browser
-            .show_window_picker(user_id, unbound.to_vec())
+            .show_window_picker(bkey, unbound.to_vec())
             .await;
         let _ = self
             .send_browser_keyboard(target, user_id, thread_id, None)
@@ -3701,7 +3709,11 @@ impl Server {
         thread_id: i64,
         msg_id: Option<MessageId>,
     ) -> Result<()> {
-        let state = match self.browser.get_state(user_id).await {
+        let state = match self
+            .browser
+            .get_state(browser_key(user_id, target, thread_id))
+            .await
+        {
             Some(s) => s,
             None => {
                 tracing::warn!("No browser state for user {user_id}");
@@ -3892,7 +3904,8 @@ impl Server {
         action: &str,
         text: &str,
     ) -> Result<()> {
-        let state = match self.browser.get_state(user_id).await {
+        let bkey = browser_key(user_id, target, thread_id);
+        let state = match self.browser.get_state(bkey).await {
             Some(s) => s,
             None => {
                 tracing::warn!("Browser action {action} for user {user_id} but no active session");
@@ -3902,14 +3915,14 @@ impl Server {
 
         match action {
             "cancel" => {
-                self.browser.end_session(user_id).await;
+                self.browser.end_session(bkey).await;
                 let _ = self
                     .im_adapter
                     .edit_message(target, msg_id, "Cancelled.")
                     .await;
             }
             "up" => {
-                self.browser.go_up(user_id).await;
+                self.browser.go_up(bkey).await;
                 let _ = self
                     .send_browser_keyboard(target, user_id, thread_id, Some(msg_id.clone()))
                     .await;
@@ -3917,7 +3930,7 @@ impl Server {
             "page" => {
                 // Toggle to next page
                 let new_page = state.page + 1;
-                self.browser.set_page(user_id, new_page).await;
+                self.browser.set_page(bkey, new_page).await;
                 let _ = self
                     .send_browser_keyboard(target, user_id, thread_id, Some(msg_id.clone()))
                     .await;
@@ -3950,7 +3963,7 @@ impl Server {
                             .await
                             .remove(&(user_id, thread_id));
                     }
-                    self.browser.end_session(user_id).await;
+                    self.browser.end_session(bkey).await;
                     // Override cwd for the new window
                     let _ = self
                         .im_adapter
@@ -3965,14 +3978,14 @@ impl Server {
                     )
                     .await?;
                 } else {
-                    self.browser.show_session_picker(user_id, sessions).await;
+                    self.browser.show_session_picker(bkey, sessions).await;
                     let _ = self
                         .send_browser_keyboard(target, user_id, thread_id, None)
                         .await;
                 }
             }
             "back" => {
-                self.browser.show_browsing(user_id).await;
+                self.browser.show_browsing(bkey).await;
                 let _ = self
                     .send_browser_keyboard(target, user_id, thread_id, Some(msg_id.clone()))
                     .await;
@@ -3988,7 +4001,7 @@ impl Server {
                         .await
                         .remove(&(user_id, thread_id));
                 }
-                self.browser.end_session(user_id).await;
+                self.browser.end_session(bkey).await;
                 let _ = self
                     .im_adapter
                     .edit_message(target, msg_id, "Creating new session...")
@@ -4009,7 +4022,7 @@ impl Server {
                 if let Some(entry) = listing.entries.get(idx)
                     && entry.is_dir
                 {
-                    self.browser.navigate_to(user_id, &entry.path).await;
+                    self.browser.navigate_to(bkey, &entry.path).await;
                     // Patch old card to text-only, send new card for fresh listing
                     let _ = self
                         .im_adapter
@@ -4023,7 +4036,7 @@ impl Server {
             s if s.starts_with("sel:") => {
                 // Select a session from the picker by index
                 let idx: usize = s[4..].parse().unwrap_or(0);
-                let state_now = self.browser.get_state(user_id).await;
+                let state_now = self.browser.get_state(bkey).await;
                 if let Some(BrowserMode::SessionPick { sessions }) =
                     state_now.as_ref().map(|s| &s.mode)
                     && let Some(session) = sessions.get(idx)
@@ -4037,7 +4050,7 @@ impl Server {
                             .await
                             .remove(&(user_id, thread_id));
                     }
-                    self.browser.end_session(user_id).await;
+                    self.browser.end_session(bkey).await;
                     let _ = self
                         .im_adapter
                         .edit_message(target, msg_id, "Resuming session...")
@@ -4055,7 +4068,7 @@ impl Server {
             }
             "new_win" => {
                 // User chose "New Session" from window picker — go to directory browser
-                self.browser.show_browsing(user_id).await;
+                self.browser.show_browsing(bkey).await;
                 let _ = self
                     .send_browser_keyboard(target, user_id, thread_id, Some(msg_id.clone()))
                     .await;
@@ -4063,12 +4076,12 @@ impl Server {
             w if w.starts_with("win:") => {
                 // User selected an unbound tmux window to attach
                 let idx: usize = w[4..].parse().unwrap_or(0);
-                let state_now = self.browser.get_state(user_id).await;
+                let state_now = self.browser.get_state(bkey).await;
                 if let Some(BrowserMode::WindowPick { windows }) =
                     state_now.as_ref().map(|s| &s.mode)
                     && let Some(entry) = windows.get(idx)
                 {
-                    self.browser.end_session(user_id).await;
+                    self.browser.end_session(bkey).await;
                     let _ = self
                         .im_adapter
                         .edit_message(target, msg_id, "Attaching to existing window...")
@@ -4094,7 +4107,7 @@ impl Server {
             }
             "switch_agent" => {
                 // Clear browser session and go back to agent picker
-                self.browser.end_session(user_id).await;
+                self.browser.end_session(bkey).await;
                 let _ = self
                     .im_adapter
                     .edit_message(target, msg_id, "Switching agent...")
@@ -7094,6 +7107,16 @@ async fn handle_ui_callback(
         _ => {}
     }
     Ok(())
+}
+
+/// Key of the conversation that owns a pending picker (directory browser,
+/// session picker, window picker).
+///
+/// Pickers capture plain text, so the state must never be shared between
+/// chats: a picker opened in one chat would otherwise swallow messages meant
+/// for the sessions bound to the user's other chats.
+fn browser_key(user_id: i64, target: &MessageTarget, thread_id: i64) -> BrowserKey {
+    BrowserKey::new(user_id, target.chat_id.0, thread_id)
 }
 
 /// Query zoxide for the best matching directory.

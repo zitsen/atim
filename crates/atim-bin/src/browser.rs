@@ -1,7 +1,8 @@
 //! Directory browser and session picker state management.
 //!
-//! Tracks per-user browsing state (current path, page, mode). The Server
-//! reads this state to build inline keyboards with proper callback tokens.
+//! Tracks per-conversation browsing state (current path, page, mode). The
+//! Server reads this state to build inline keyboards with proper callback
+//! tokens.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,29 @@ use tokio::sync::Mutex;
 
 /// Items per page in the directory listing.
 const PAGE_SIZE: usize = 10;
+
+/// Conversation that owns a picker: user + chat + thread.
+///
+/// A pending picker captures plain text, so it must be scoped to the
+/// conversation it was opened in. Keying by user alone lets a picker opened
+/// in one chat swallow every message the user sends in the other chats
+/// bound to their own tmux windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BrowserKey {
+    pub user_id: i64,
+    pub chat_id: i64,
+    pub thread_id: i64,
+}
+
+impl BrowserKey {
+    pub fn new(user_id: i64, chat_id: i64, thread_id: i64) -> Self {
+        Self {
+            user_id,
+            chat_id,
+            thread_id,
+        }
+    }
+}
 
 /// State for a user's directory browsing session.
 #[derive(Debug, Clone)]
@@ -86,7 +110,7 @@ pub struct WindowPickerPage {
 
 /// Manages directory browser state (no UI logic — just state transitions).
 pub struct DirectoryBrowser {
-    sessions: Arc<Mutex<HashMap<i64, BrowserState>>>,
+    sessions: Arc<Mutex<HashMap<BrowserKey, BrowserState>>>,
 }
 
 impl DirectoryBrowser {
@@ -98,15 +122,15 @@ impl DirectoryBrowser {
 
     /// Access the internal sessions map (used for testing/inspection).
     #[allow(dead_code)]
-    pub fn state(&self) -> &Arc<Mutex<HashMap<i64, BrowserState>>> {
+    pub fn state(&self) -> &Arc<Mutex<HashMap<BrowserKey, BrowserState>>> {
         &self.sessions
     }
 
-    /// Start a new browsing session for a user at a given path.
-    pub async fn start_browsing(&self, user_id: i64, start_path: &Path) {
+    /// Start a new browsing session for a conversation at a given path.
+    pub async fn start_browsing(&self, key: BrowserKey, start_path: &Path) {
         let mut map = self.sessions.lock().await;
         map.insert(
-            user_id,
+            key,
             BrowserState {
                 current_path: start_path.to_path_buf(),
                 page: 0,
@@ -115,22 +139,22 @@ impl DirectoryBrowser {
         );
     }
 
-    pub async fn get_state(&self, user_id: i64) -> Option<BrowserState> {
+    pub async fn get_state(&self, key: BrowserKey) -> Option<BrowserState> {
         let map = self.sessions.lock().await;
-        map.get(&user_id).cloned()
+        map.get(&key).cloned()
     }
 
-    pub async fn navigate_to(&self, user_id: i64, path: &Path) {
+    pub async fn navigate_to(&self, key: BrowserKey, path: &Path) {
         let mut map = self.sessions.lock().await;
-        if let Some(state) = map.get_mut(&user_id) {
+        if let Some(state) = map.get_mut(&key) {
             state.current_path = path.to_path_buf();
             state.page = 0;
         }
     }
 
-    pub async fn go_up(&self, user_id: i64) {
+    pub async fn go_up(&self, key: BrowserKey) {
         let mut map = self.sessions.lock().await;
-        if let Some(state) = map.get_mut(&user_id)
+        if let Some(state) = map.get_mut(&key)
             && let Some(parent) = state.current_path.parent()
         {
             state.current_path = parent.to_path_buf();
@@ -138,34 +162,34 @@ impl DirectoryBrowser {
         }
     }
 
-    pub async fn show_session_picker(&self, user_id: i64, sessions: Vec<ClaudeSession>) {
+    pub async fn show_session_picker(&self, key: BrowserKey, sessions: Vec<ClaudeSession>) {
         let mut map = self.sessions.lock().await;
-        if let Some(state) = map.get_mut(&user_id) {
+        if let Some(state) = map.get_mut(&key) {
             state.mode = BrowserMode::SessionPick { sessions };
             state.page = 0;
         }
     }
 
     /// Switch to window picker mode with the given list of unbound windows.
-    pub async fn show_window_picker(&self, user_id: i64, windows: Vec<WindowEntry>) {
+    pub async fn show_window_picker(&self, key: BrowserKey, windows: Vec<WindowEntry>) {
         let mut map = self.sessions.lock().await;
-        if let Some(state) = map.get_mut(&user_id) {
+        if let Some(state) = map.get_mut(&key) {
             state.mode = BrowserMode::WindowPick { windows };
             state.page = 0;
         }
     }
 
-    pub async fn show_browsing(&self, user_id: i64) {
+    pub async fn show_browsing(&self, key: BrowserKey) {
         let mut map = self.sessions.lock().await;
-        if let Some(state) = map.get_mut(&user_id) {
+        if let Some(state) = map.get_mut(&key) {
             state.mode = BrowserMode::Browsing;
             state.page = 0;
         }
     }
 
-    pub async fn set_page(&self, user_id: i64, page: usize) {
+    pub async fn set_page(&self, key: BrowserKey, page: usize) {
         let mut map = self.sessions.lock().await;
-        if let Some(state) = map.get_mut(&user_id) {
+        if let Some(state) = map.get_mut(&key) {
             let max_page = match &state.mode {
                 BrowserMode::Browsing => {
                     let entries = read_dir_entries(&state.current_path);
@@ -180,9 +204,9 @@ impl DirectoryBrowser {
         }
     }
 
-    pub async fn end_session(&self, user_id: i64) {
+    pub async fn end_session(&self, key: BrowserKey) {
         let mut map = self.sessions.lock().await;
-        map.remove(&user_id);
+        map.remove(&key);
     }
 }
 
@@ -362,29 +386,47 @@ mod tests {
     #[tokio::test]
     async fn test_browser_lifecycle() {
         let browser = DirectoryBrowser::new();
+        let key = BrowserKey::new(100, 1, 1);
         let path = std::env::temp_dir();
-        browser.start_browsing(100, &path).await;
-        let state = browser.get_state(100).await.unwrap();
+        browser.start_browsing(key, &path).await;
+        let state = browser.get_state(key).await.unwrap();
         assert_eq!(state.current_path, path);
         assert_eq!(state.mode, BrowserMode::Browsing);
 
-        browser.go_up(100).await;
-        browser.end_session(100).await;
-        assert!(browser.get_state(100).await.is_none());
+        browser.go_up(key).await;
+        browser.end_session(key).await;
+        assert!(browser.get_state(key).await.is_none());
     }
 
     #[tokio::test]
     async fn test_session_picker_mode_switch() {
         let browser = DirectoryBrowser::new();
-        browser.start_browsing(200, &std::env::temp_dir()).await;
-        browser.show_session_picker(200, vec![]).await;
-        let state = browser.get_state(200).await.unwrap();
+        let key = BrowserKey::new(200, 2, 2);
+        browser.start_browsing(key, &std::env::temp_dir()).await;
+        browser.show_session_picker(key, vec![]).await;
+        let state = browser.get_state(key).await.unwrap();
         assert_eq!(state.mode, BrowserMode::SessionPick { sessions: vec![] });
 
-        browser.show_browsing(200).await;
-        let state = browser.get_state(200).await.unwrap();
+        browser.show_browsing(key).await;
+        let state = browser.get_state(key).await.unwrap();
         assert_eq!(state.mode, BrowserMode::Browsing);
-        browser.end_session(200).await;
+        browser.end_session(key).await;
+    }
+
+    #[tokio::test]
+    async fn test_browser_state_is_scoped_per_conversation() {
+        let browser = DirectoryBrowser::new();
+        let chat_a = BrowserKey::new(7, 100, 1001);
+        let chat_b = BrowserKey::new(7, 200, 2002);
+        browser.start_browsing(chat_a, &std::env::temp_dir()).await;
+
+        // Same user, different chat: the picker must not leak into chat B,
+        // or it would swallow messages meant for chat B's session.
+        assert!(browser.get_state(chat_a).await.is_some());
+        assert!(browser.get_state(chat_b).await.is_none());
+
+        browser.end_session(chat_a).await;
+        assert!(browser.get_state(chat_a).await.is_none());
     }
 
     #[test]
@@ -450,7 +492,8 @@ mod tests {
         let browser = DirectoryBrowser::new();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            browser.start_browsing(400, &std::env::temp_dir()).await;
+            let key = BrowserKey::new(400, 4, 4);
+            browser.start_browsing(key, &std::env::temp_dir()).await;
             let windows = vec![
                 WindowEntry {
                     window_id: "@1".into(),
@@ -465,10 +508,10 @@ mod tests {
                     agent_type: String::new(),
                 },
             ];
-            browser.show_window_picker(400, windows.clone()).await;
-            let state = browser.get_state(400).await.unwrap();
+            browser.show_window_picker(key, windows.clone()).await;
+            let state = browser.get_state(key).await.unwrap();
             assert_eq!(state.mode, BrowserMode::WindowPick { windows });
-            browser.end_session(400).await;
+            browser.end_session(key).await;
         });
     }
 
@@ -522,11 +565,12 @@ mod tests {
         let browser = DirectoryBrowser::new();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            browser.start_browsing(300, &PathBuf::from("/")).await;
-            browser.set_page(300, 999).await; // should clamp
-            let state = browser.get_state(300).await.unwrap();
+            let key = BrowserKey::new(300, 3, 3);
+            browser.start_browsing(key, &PathBuf::from("/")).await;
+            browser.set_page(key, 999).await; // should clamp
+            let state = browser.get_state(key).await.unwrap();
             assert!(state.page < 100); // clamped to something reasonable
-            browser.end_session(300).await;
+            browser.end_session(key).await;
         });
     }
 }
