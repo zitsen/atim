@@ -1252,6 +1252,24 @@ impl super::Server {
                     }
                 }
             }
+            // ── Self-update ──
+            "update" | "upgrade" => {
+                let im = self.im_adapter.clone();
+                let tgt = target.clone();
+                tokio::spawn(async move {
+                    super::update::run(im, tgt, false).await;
+                });
+            }
+            cmd if cmd.starts_with("update ") || cmd.starts_with("upgrade ") => {
+                let force = cmd
+                    .split_whitespace()
+                    .any(|w| w == "force" || w == "--force");
+                let im = self.im_adapter.clone();
+                let tgt = target.clone();
+                tokio::spawn(async move {
+                    super::update::run(im, tgt, force).await;
+                });
+            }
             // ── Config commands (also accessible via /atim config) ──
             "show" | "sh" => {
                 self.handle_config_show(target, user_id).await;
@@ -1312,6 +1330,9 @@ impl super::Server {
                     "**Config**\n",
                     "`/atim config` (`c`) — Show chat config\n",
                     "`/atim config set <key> <value>` — Set config\n\n",
+                    "**Maintenance**\n",
+                    "`/atim update` — Update atim from the latest GitHub release\n",
+                    "`/atim update force` — Reinstall the latest release\n\n",
                     "**Session control**\n",
                     "`/switch <agent>` — Switch running agent\n",
                     "`/rebind` — Re-detect agent & session\n",

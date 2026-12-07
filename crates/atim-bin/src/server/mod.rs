@@ -30,6 +30,7 @@ use crate::browser::{BrowserKey, BrowserMode, DirectoryBrowser};
 
 mod opencode_forms;
 mod recovery;
+mod update;
 
 /// Key type for per-user pending state: (user_id, thread_id).
 /// thread_id serves as the sole chat identifier — for Feishu, thread_id == chat_id.
