@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "atim"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "atim-core",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "atim-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "atim-im"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "atim-core",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "atim-monitor"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "atim-core",
  "atim-parser",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "atim-parser"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "atim-core",
  "base64 0.23.1",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "atim-queue"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "atim-core",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "atim-state"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "atim-core",
  "chrono",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "atim-tmux"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "ab_glyph",
  "async-trait",
