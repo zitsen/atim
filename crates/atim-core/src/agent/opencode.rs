@@ -255,7 +255,10 @@ mod tests {
     #[test]
     fn test_resume_uses_the_session_flag() {
         let resume = OpenCodeAgent.resume_command("ses_abc123").expect("resume");
-        assert!(resume.ends_with("-s ses_abc123"), "unexpected: {resume}");
+        assert!(
+            resume.ends_with("-s ses_abc123"),
+            "resume command should pass the session id via -s"
+        );
         assert!(resume.contains("opencode"));
     }
 

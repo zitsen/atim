@@ -247,16 +247,28 @@ mod tests {
             Some(vec!["--autocompact".into(), "900000".into()]),
         );
         let cmd = handle.resume_command("abc-123").expect("claude resumes");
-        assert!(cmd.contains("--resume abc-123"), "{cmd}");
-        assert!(cmd.contains("--autocompact 900000"), "{cmd}");
+        assert!(
+            cmd.contains("--resume abc-123"),
+            "resume command missing the session id"
+        );
+        assert!(
+            cmd.contains("--autocompact 900000"),
+            "configured --autocompact value missing"
+        );
         // The hardcoded default must not win over the configured value.
-        assert!(!cmd.contains("--autocompact auto"), "{cmd}");
+        assert!(
+            !cmd.contains("--autocompact auto"),
+            "hardcoded --autocompact auto won over the configured value"
+        );
     }
 
     #[test]
     fn test_resume_command_without_override_uses_agent_defaults() {
         let handle = AgentHandle::new(ClaudeAgent);
         let cmd = handle.resume_command("abc-123").expect("claude resumes");
-        assert!(cmd.contains("--autocompact auto"), "{cmd}");
+        assert!(
+            cmd.contains("--autocompact auto"),
+            "default --autocompact auto missing"
+        );
     }
 }

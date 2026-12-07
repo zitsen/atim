@@ -143,8 +143,37 @@ async fn endpoint() -> Option<(String, String)> {
         .trim_end_matches('/')
         .to_string();
 
+    // The service and its basic-auth password are machine-local. Refuse any
+    // endpoint that is not loopback so a tampered `opencode service status`
+    // cannot send credentials to another host.
+    if !is_loopback_url(&url) {
+        tracing::warn!("[opencode-forms] refusing non-loopback OpenCode endpoint: {url}");
+        return None;
+    }
+
     *ENDPOINT.lock().await = Some((url.clone(), password.clone(), Instant::now()));
     Some((url, password))
+}
+
+/// Whether `url` points at the local machine (IPv4/IPv6 loopback or
+/// `localhost`). The OpenCode service is loopback-only by design.
+fn is_loopback_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(without_bracket) = authority.strip_prefix('[') {
+        without_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(host, _port)| host)
+            .unwrap_or(authority)
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 async fn invalidate_endpoint() {
@@ -351,6 +380,17 @@ pub fn answer_value(field: &FormField, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_loopback_url_allowlist() {
+        assert!(is_loopback_url("http://127.0.0.1:49374"));
+        assert!(is_loopback_url("http://localhost:1234"));
+        assert!(is_loopback_url("http://[::1]:8080"));
+        assert!(is_loopback_url("https://127.0.0.1:49374/"));
+        assert!(!is_loopback_url("http://192.168.1.10:49374"));
+        assert!(!is_loopback_url("https://example.com"));
+        assert!(!is_loopback_url("ftp://127.0.0.1:1"));
+    }
 
     fn option(value: &str) -> FormOption {
         FormOption {
