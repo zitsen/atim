@@ -148,6 +148,10 @@ pub struct Server {
     pub pending_rename_names: Arc<Mutex<HashMap<UserTriple, String>>>,
     /// Multi-question AskUser state: (user_id, thread_id) -> pending questions.
     pub pending_ask_questions: Arc<Mutex<HashMap<UserTriple, PendingAskQuestions>>>,
+    /// Single-question AskUser state: (user_id, thread_id) -> question JSON.
+    /// Kept so a click can update the card in place instead of leaving the
+    /// buttons live for repeat clicks.
+    pub pending_single_questions: Arc<Mutex<HashMap<UserTriple, serde_json::Value>>>,
     /// OpenCode question forms already forwarded to a chat (form_id).
     pub opencode_forms_seen: Arc<Mutex<HashSet<String>>>,
     /// Inbound messages awaiting a real assistant answer:
@@ -3627,15 +3631,22 @@ impl Server {
         };
 
         if questions.len() <= 1 {
-            // Single question: send directly
-            let q = &questions[0];
-            let card = Self::build_question_card(q, 0, 1);
-            return self.im_adapter.send_card(target, &card).await;
+            // Single question: send it and remember the question so a click
+            // can update this very card in place.
+            let q = questions[0].clone();
+            let thread_id = target.thread_id.map(|t| t.0).unwrap_or(0);
+            let key = (user_id, thread_id);
+            self.pending_ask_questions.lock().await.remove(&key);
+            let card = Self::build_question_card(&q, 0, 1);
+            let mid = self.im_adapter.send_card(target, &card).await?;
+            self.pending_single_questions.lock().await.insert(key, q);
+            return Ok(mid);
         }
 
         // Multi-question: send first, store the rest
         let thread_id = target.thread_id.map(|t| t.0).unwrap_or(0);
         let key = (user_id, thread_id);
+        self.pending_single_questions.lock().await.remove(&key);
 
         let total = questions.len();
         let first_card = Self::build_question_card(&questions[0], 0, total);
@@ -3698,6 +3709,25 @@ impl Server {
             card = card.actions_equal(pair.to_vec());
         }
         card.actions_equal(vec![CardButton::danger("✖ Cancel", "ui:esc")])
+            .build()
+    }
+
+    /// Render an answered question card in place: show the picked option and
+    /// drop the buttons so the same card cannot be clicked twice.
+    fn build_answered_question_card(q: &serde_json::Value, oi: usize) -> Card {
+        let question = q["question"].as_str().unwrap_or("Question");
+        let label = q["options"]
+            .as_array()
+            .and_then(|opts| opts.get(oi))
+            .and_then(|opt| opt["label"].as_str())
+            .unwrap_or("?");
+        Card::builder()
+            .header("✅ Question", "green")
+            .markdown(format!(
+                "**{question}**\n\n已选择：**{}. {}**",
+                oi + 1,
+                label
+            ))
             .build()
     }
 
@@ -5202,91 +5232,115 @@ impl Server {
                     })
                 };
 
-                // Drive the TUI with the same key sequence as a single-question
-                // card: move the cursor onto the option, then Enter. Typing the
-                // option number into the dialog dismisses it instead.
-                if let Some(ref wid) = window_id {
-                    let select_data = format!("ui:select:{oi}");
-                    tracing::info!(
-                        "[ui:answer] selecting option {} in window {}",
-                        oi + 1,
-                        wid.0
-                    );
-                    let _ = handle_ui_callback(&self.tmux_mgr, &wid.0, &select_data).await;
+                // Multi-question flow takes precedence. A single-question card
+                // has no multi state; it is answered and updated in place.
+                let pending = {
+                    let mut map = self.pending_ask_questions.lock().await;
+                    map.remove(&key)
+                };
+                let single = if pending.is_none() {
+                    let mut map = self.pending_single_questions.lock().await;
+                    map.remove(&key)
                 } else {
-                    tracing::warn!("[ui:answer] no window_id found for user={user_id}");
-                }
+                    None
+                };
 
-                let mut pending_map = self.pending_ask_questions.lock().await;
-                if let Some(mut pending) = pending_map.remove(&key) {
-                    // The visible card belongs to `current`; a click on a stale
-                    // card (older cards stay visible when recall is disabled)
-                    // must not be recorded.
-                    let expected_qi = pending.answers.len();
-                    if qi != expected_qi {
-                        tracing::warn!(
-                            "[ui:answer] stale card qi={qi} (expected {expected_qi}); ignoring"
-                        );
-                        pending_map.insert(key, pending);
-                    } else {
-                        let q_text = pending.current["question"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        let label = pending.current["options"]
-                            .as_array()
-                            .and_then(|opts| opts.get(oi))
-                            .and_then(|opt| opt["label"].as_str())
-                            .unwrap_or("?")
-                            .to_string();
-                        pending.answers.push((q_text, label));
-
-                        if pending.questions.is_empty() {
-                            // All questions answered — send summary with buttons
-                            let mut summary = String::from("**Answers:**\n");
-                            for (q, a) in &pending.answers {
-                                summary.push_str(&format!("- {}: **{}**\n", q, a));
-                            }
-                            let card = Card::builder()
-                                .header("📝 Answers", "green")
-                                .markdown(summary)
-                                .actions_equal(vec![
-                                    CardButton::primary("✅ Submit", "ui:enter"),
-                                    CardButton::danger("✖ Cancel", "ui:esc"),
-                                ])
-                                .build();
-                            let _ = self.im_adapter.delete_message(&target, &msg_id).await;
-                            let _ = self.im_adapter.send_card(&target, &card).await;
+                match (pending, single) {
+                    (Some(mut pending), _) => {
+                        // The visible card belongs to `current`; a click on a
+                        // stale card (older cards stay visible when recall is
+                        // disabled) must not be recorded or forwarded.
+                        let expected_qi = pending.answers.len();
+                        if qi != expected_qi {
+                            tracing::warn!(
+                                "[ui:answer] stale card qi={qi} (expected {expected_qi}); ignoring"
+                            );
+                            self.pending_ask_questions.lock().await.insert(key, pending);
                         } else {
-                            // More questions: send the next card.
-                            let next_q = pending.questions.remove(0);
-                            let qi_current = pending.answers.len();
-                            let card =
-                                Self::build_question_card(&next_q, qi_current, pending.total);
-                            let _ = self.im_adapter.delete_message(&target, &msg_id).await;
-                            let _new_mid = self.im_adapter.send_card(&target, &card).await?;
-                            pending.current = next_q;
-                            pending_map.insert(key, pending);
+                            // Drive the TUI with the same key sequence as a
+                            // single-question card: move the cursor onto the
+                            // option, then Enter. Typing the option number into
+                            // the dialog dismisses it instead.
+                            if let Some(ref wid) = window_id {
+                                let select_data = format!("ui:select:{oi}");
+                                tracing::info!(
+                                    "[ui:answer] selecting option {} in window {}",
+                                    oi + 1,
+                                    wid.0
+                                );
+                                let _ =
+                                    handle_ui_callback(&self.tmux_mgr, &wid.0, &select_data).await;
+                            } else {
+                                tracing::warn!("[ui:answer] no window_id found for user={user_id}");
+                            }
+
+                            let q_text = pending.current["question"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            let label = pending.current["options"]
+                                .as_array()
+                                .and_then(|opts| opts.get(oi))
+                                .and_then(|opt| opt["label"].as_str())
+                                .unwrap_or("?")
+                                .to_string();
+                            pending.answers.push((q_text, label));
+
+                            if pending.questions.is_empty() {
+                                // All questions answered — send summary with buttons
+                                let mut summary = String::from("**Answers:**\n");
+                                for (q, a) in &pending.answers {
+                                    summary.push_str(&format!("- {}: **{}**\n", q, a));
+                                }
+                                let card = Card::builder()
+                                    .header("📝 Answers", "green")
+                                    .markdown(summary)
+                                    .actions_equal(vec![
+                                        CardButton::primary("✅ Submit", "ui:enter"),
+                                        CardButton::danger("✖ Cancel", "ui:esc"),
+                                    ])
+                                    .build();
+                                let _ = self.im_adapter.delete_message(&target, &msg_id).await;
+                                let _ = self.im_adapter.send_card(&target, &card).await;
+                            } else {
+                                // More questions: send the next card.
+                                let next_q = pending.questions.remove(0);
+                                let qi_current = pending.answers.len();
+                                let card =
+                                    Self::build_question_card(&next_q, qi_current, pending.total);
+                                let _ = self.im_adapter.delete_message(&target, &msg_id).await;
+                                let _new_mid = self.im_adapter.send_card(&target, &card).await?;
+                                pending.current = next_q;
+                                self.pending_ask_questions.lock().await.insert(key, pending);
+                            }
                         }
                     }
-                } else {
-                    // No pending questions — treat as regular ui:select
-                    let rt = self.state_mgr.load_runtime().await?;
-                    let cb = rt.chat_bindings.iter().find(|b| {
-                        b.user_id == user_id
-                            && (b.thread_id == thread_id || b.chat_id == target.chat_id.0)
-                    });
-                    if let Some(wid) = cb
-                        .filter(|cb| !cb.session_id.is_empty())
-                        .and_then(|cb| {
-                            rt.window_bindings
-                                .values()
-                                .find(|wb| wb.session_id == cb.session_id)
-                        })
-                        .map(|wb| &wb.window_id)
-                    {
-                        let select_data = format!("ui:select:{}", parts.get(1).unwrap_or(&"0"));
-                        let _ = handle_ui_callback(&self.tmux_mgr, wid, &select_data).await;
+                    (None, Some(question)) => {
+                        // Single question: drive the TUI once, then mark the
+                        // card answered in place so its buttons disappear.
+                        if let Some(ref wid) = window_id {
+                            let select_data = format!("ui:select:{oi}");
+                            tracing::info!(
+                                "[ui:answer] selecting option {} in window {} (single question)",
+                                oi + 1,
+                                wid.0
+                            );
+                            let _ = handle_ui_callback(&self.tmux_mgr, &wid.0, &select_data).await;
+                        } else {
+                            tracing::warn!("[ui:answer] no window_id found for user={user_id}");
+                        }
+
+                        let card = Self::build_answered_question_card(&question, oi);
+                        if let Err(e) = self.im_adapter.edit_card(&target, &msg_id, &card).await {
+                            tracing::warn!("[ui:answer] in-place card update failed: {e}");
+                        }
+                    }
+                    (None, None) => {
+                        // State already consumed (double click, or atim
+                        // restarted mid-question). Do not re-send keys blindly.
+                        tracing::warn!(
+                            "[ui:answer] no pending question for key={key:?}; ignoring click"
+                        );
                     }
                 }
             }
@@ -5301,6 +5355,18 @@ impl Server {
             let rt = self.state_mgr.load_runtime().await?;
             let chat_id = target.chat_id.0;
             let thread_id = target.thread_id.map(|t| t.0).unwrap_or(0);
+            // Cancelling a question drops its pending state so later clicks on
+            // the still-visible card are ignored instead of recorded.
+            if data == "ui:esc" {
+                self.pending_single_questions
+                    .lock()
+                    .await
+                    .remove(&(user_id, thread_id));
+                self.pending_ask_questions
+                    .lock()
+                    .await
+                    .remove(&(user_id, thread_id));
+            }
             // Try exact (user_id, thread_id) match first, then fall back to
             // (user_id, chat_id) for group chats where card actions don't
             // include a thread_id.
@@ -7210,6 +7276,40 @@ mod tests {
         assert!(buttons.contains(&"2. 跳过"));
         // The description must not leak back into the button text.
         assert!(!buttons.iter().any(|b| b.contains('…')));
+    }
+
+    #[test]
+    fn test_answered_question_card_shows_the_selection_without_buttons() {
+        let q = serde_json::json!({
+            "question": "是否应用？",
+            "options": [
+                {"label": "应用", "description": "立即执行"},
+                {"label": "跳过", "description": "不执行"}
+            ]
+        });
+        let card = Server::build_answered_question_card(&q, 1);
+
+        assert_eq!(
+            card.header.as_ref().map(|h| h.title.as_str()),
+            Some("✅ Question")
+        );
+        let markdown = card
+            .elements
+            .iter()
+            .find_map(|e| match e {
+                CardElement::Markdown(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("markdown body");
+        assert!(markdown.contains("是否应用？"));
+        assert!(markdown.contains("已选择：**2. 跳过**"));
+        // The buttons must be gone after the in-place update.
+        assert!(
+            !card
+                .elements
+                .iter()
+                .any(|e| matches!(e, CardElement::Actions { .. }))
+        );
     }
 
     #[test]
