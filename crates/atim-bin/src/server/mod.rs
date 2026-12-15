@@ -1229,7 +1229,7 @@ impl Server {
         if meta.len() > MAX_FILE_BYTES {
             let _ = self
                 .im_adapter
-                .send_message(target, "❌ 文件超过 30 MB 上限。")
+                .send_message(target, "❌ 文件超过 30 MB 上限（飞书单文件发送上限为 30 MB）。")
                 .await;
             return Ok(());
         }
