@@ -1329,17 +1329,16 @@ impl Server {
         let chat_id_val = target.chat_id.0;
         let find_cb = || -> Option<(ChatBinding, Option<&WindowBinding>)> {
             let cb = rt
-                .chat_bindings
-                .iter()
-                .find(|b| b.user_id == user_id && b.thread_id == thread_id_val)
-                .or_else(|| {
-                    // Fallback: match by chat_id for card reply threads
-                    rt.chat_bindings
-                        .iter()
-                        .find(|b| b.user_id == user_id && b.chat_id == chat_id_val)
-                })?
+                .find_chat_binding(user_id, thread_id_val, chat_id_val, is_group)?
                 .clone();
-            let wb = rt.resolve_window_binding(user_id, cb.thread_id);
+            // The window binding hangs off the session, not the member: a
+            // group member reusing the chat's binding has no binding row of
+            // their own.
+            let wb = rt
+                .window_bindings
+                .values()
+                .find(|wb| !wb.session_id.is_empty() && wb.session_id == cb.session_id)
+                .or_else(|| rt.resolve_window_binding(user_id, cb.thread_id));
             Some((cb, wb))
         };
 

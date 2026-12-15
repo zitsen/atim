@@ -104,6 +104,62 @@ impl RuntimeState {
         let wid = self.resolve_window_id(user_id, thread_id)?;
         Some((cb, wid))
     }
+
+    /// Find the chat binding that should handle an inbound message.
+    ///
+    /// The member's own binding wins (p2p chats, and the group member who
+    /// created the session). Group chats are shared: any member @-ing the bot
+    /// talks to the group's session, so when the sender has no binding of
+    /// their own, fall back to a binding for the same chat regardless of who
+    /// created it — preferring one whose session still has a live window
+    /// binding.
+    pub fn find_chat_binding(
+        &self,
+        user_id: i64,
+        thread_id: i64,
+        chat_id: i64,
+        is_group: bool,
+    ) -> Option<&ChatBinding> {
+        if let Some(cb) = self
+            .chat_bindings
+            .iter()
+            .find(|b| b.user_id == user_id && b.thread_id == thread_id)
+        {
+            return Some(cb);
+        }
+        if let Some(cb) = self
+            .chat_bindings
+            .iter()
+            .find(|b| b.user_id == user_id && b.chat_id == chat_id)
+        {
+            return Some(cb);
+        }
+        if !is_group {
+            return None;
+        }
+        let candidates: Vec<&ChatBinding> = self
+            .chat_bindings
+            .iter()
+            .filter(|b| b.chat_id == chat_id)
+            .collect();
+        let picked = candidates
+            .iter()
+            .find(|b| {
+                !b.session_id.is_empty()
+                    && self
+                        .window_bindings
+                        .values()
+                        .any(|wb| wb.session_id == b.session_id)
+            })
+            .or_else(|| candidates.last())
+            .copied()?;
+        tracing::info!(
+            "[binding] group fallback for user {user_id}: using '{}' (session {})",
+            picked.display_name,
+            picked.session_id
+        );
+        Some(picked)
+    }
 }
 
 // ── Monitor / agent types (unchanged) ──
@@ -132,4 +188,75 @@ pub struct UserWindowOffset {
     pub user_id: i64,
     pub window_id: String,
     pub offset: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cb(user: i64, chat: i64, thread: i64, session: &str, name: &str) -> ChatBinding {
+        ChatBinding {
+            user_id: user,
+            thread_id: thread,
+            chat_id: chat,
+            display_name: name.into(),
+            group_chat_id: None,
+            topic_name: None,
+            session_id: session.into(),
+            reply_at_only: false,
+        }
+    }
+
+    fn wb(window: &str, session: &str) -> WindowBinding {
+        WindowBinding {
+            window_id: window.into(),
+            session_id: session.into(),
+            cwd: String::new(),
+            agent_type: "claude".into(),
+            window_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_group_member_falls_back_to_the_chat_binding() {
+        let mut rt = RuntimeState::default();
+        rt.chat_bindings.push(cb(1, 100, 100, "ses-1", "ops"));
+        rt.window_bindings.insert("@0".into(), wb("@0", "ses-1"));
+
+        let found = rt.find_chat_binding(2, 100, 100, true).expect("fallback");
+        assert_eq!(found.user_id, 1);
+        assert_eq!(found.session_id, "ses-1");
+    }
+
+    #[test]
+    fn test_p2p_other_user_gets_no_binding() {
+        let mut rt = RuntimeState::default();
+        rt.chat_bindings.push(cb(1, 100, 100, "ses-1", "dm"));
+        rt.window_bindings.insert("@0".into(), wb("@0", "ses-1"));
+
+        assert!(rt.find_chat_binding(2, 100, 100, false).is_none());
+    }
+
+    #[test]
+    fn test_own_binding_wins_over_the_group_fallback() {
+        let mut rt = RuntimeState::default();
+        rt.chat_bindings.push(cb(1, 100, 100, "ses-1", "owner"));
+        rt.window_bindings.insert("@0".into(), wb("@0", "ses-1"));
+        rt.chat_bindings.push(cb(2, 100, 100, "ses-2", "member"));
+        rt.window_bindings.insert("@1".into(), wb("@1", "ses-2"));
+
+        let found = rt.find_chat_binding(2, 100, 100, true).expect("own");
+        assert_eq!(found.session_id, "ses-2");
+    }
+
+    #[test]
+    fn test_group_fallback_prefers_a_live_window() {
+        let mut rt = RuntimeState::default();
+        rt.chat_bindings.push(cb(1, 100, 100, "", "stale"));
+        rt.chat_bindings.push(cb(2, 100, 100, "ses-2", "live"));
+        rt.window_bindings.insert("@0".into(), wb("@0", "ses-2"));
+
+        let found = rt.find_chat_binding(3, 100, 100, true).expect("live");
+        assert_eq!(found.session_id, "ses-2");
+    }
 }
