@@ -1929,7 +1929,16 @@ impl Server {
                     && agent.supports_sessions()
                     && let Some(resume_cmd) = agent.resume_command(sid)
                 {
-                    resume_cmd
+                    // A pruned/missing conversation file makes the agent exit
+                    // with "No conversation found"; launch a fresh session.
+                    if self.session_is_resumable(&agent, sid).await {
+                        resume_cmd
+                    } else {
+                        tracing::warn!(
+                            "[reload] session {sid} has no conversation file; launching a fresh session"
+                        );
+                        agent_launch_cmd(&agent)
+                    }
                 } else {
                     agent_launch_cmd(&agent)
                 };

@@ -279,11 +279,32 @@ impl super::Server {
             }
         };
 
-        // Launch agent (resume only when this agent supports that session).
-        let resume_cmd = if session_id.is_empty() {
-            None
-        } else {
+        // Launch agent. Resume only when the agent supports the session and
+        // the conversation actually exists on this host: `claude --resume
+        // <id>` for a missing/pruned file exits immediately with "No
+        // conversation found with session ID" and leaves the window at a
+        // shell prompt.
+        let resume_supported =
+            !session_id.is_empty() && agent.resume_command(&session_id).is_some();
+        let resumable = resume_supported && self.session_is_resumable(&agent, &session_id).await;
+        if resume_supported && !resumable {
+            tracing::warn!(
+                "[recover] session {session_id} has no conversation file on this host; starting a fresh session"
+            );
+            let _ = self
+                .im_adapter
+                .send_message(
+                    target,
+                    &format!(
+                        "⚠️ 会话 `{session_id}` 的对话记录在本机不存在（可能已被清理），无法恢复；将启动新会话。"
+                    ),
+                )
+                .await;
+        }
+        let resume_cmd = if resumable {
             agent.resume_command(&session_id)
+        } else {
+            None
         };
         let resumes_session = resume_cmd.is_some();
         let launch_cmd = resume_cmd.unwrap_or_else(|| agent_launch_cmd(&agent));
@@ -475,6 +496,23 @@ impl super::Server {
             .wait_for_agent_ready(&new_window_id, Duration::from_secs(10))
             .await;
 
+        // The resumed agent may have exited right after launch (e.g. the
+        // conversation file was missing). Never type the pending message into
+        // a bare shell prompt.
+        if let Ok(info) = self.tmux_mgr.find_window(&new_window_id).await
+            && is_shell_process(&info.current_command)
+        {
+            let _ = self
+                .im_adapter
+                .edit_message(
+                    target,
+                    msg_id,
+                    "❌ Agent exited before the message could be sent. Send `/new` to start a fresh session.",
+                )
+                .await;
+            return Ok(());
+        }
+
         // Forward the user's original text to the agent.
         // resolve_session_id above gives the agent enough time to initialize.
         tracing::info!(
@@ -505,6 +543,30 @@ impl super::Server {
             .await;
 
         Ok(())
+    }
+
+    /// Whether a recovery or reload should pass `--resume <id>` for
+    /// `session_id`.
+    ///
+    /// OpenCode keeps sessions in its SQLite store (no JSONL), so its ids are
+    /// always resumable. JSONL-backed agents (Claude/Codex/Copilot) can only
+    /// resume a session whose conversation file still exists on this host; a
+    /// pruned file makes the agent exit immediately with "No conversation
+    /// found with session ID" and leaves the window at a shell prompt.
+    pub(super) fn should_resume_session(
+        agent_name: &str,
+        session_id: &str,
+        jsonl_found: bool,
+    ) -> bool {
+        !session_id.is_empty() && (agent_name == "opencode" || jsonl_found)
+    }
+
+    pub(super) async fn session_is_resumable(&self, agent: &AgentHandle, session_id: &str) -> bool {
+        if agent.name() == "opencode" {
+            return !session_id.is_empty();
+        }
+        let found = resolve_jsonl(session_id).await.is_some();
+        Self::should_resume_session(agent.name(), session_id, found)
     }
 
     /// Rename a bound window and its tmux window to a new name.
@@ -1758,5 +1820,22 @@ user@host ~ % claude
         let capture = "noise\n  /status  \nVersion: 2.1.284\n";
         let out = after_last_mention(capture, "/status");
         assert_eq!(out, "  /status  \nVersion: 2.1.284");
+    }
+
+    #[test]
+    fn test_should_resume_session_requires_a_conversation_file() {
+        assert!(!super::super::Server::should_resume_session(
+            "claude", "", true
+        ));
+        assert!(!super::super::Server::should_resume_session(
+            "claude", "abc", false
+        ));
+        assert!(super::super::Server::should_resume_session(
+            "claude", "abc", true
+        ));
+        // OpenCode keeps sessions in its SQLite store, not JSONL.
+        assert!(super::super::Server::should_resume_session(
+            "opencode", "ses_1", false
+        ));
     }
 }
