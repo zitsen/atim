@@ -210,6 +210,92 @@ fn session_id_from_status_capture(before: &str, after: &str) -> Option<String> {
         .last()
 }
 
+fn has_codex_status_tabs(pane: &str) -> bool {
+    pane.lines()
+        .any(|line| line.trim_start().starts_with(">_ Session status"))
+        && pane.lines().any(|line| {
+            line.split_whitespace()
+                .eq(["Overview", "Configuration", "Session"])
+        })
+}
+
+/// Query the running agent for the session ID of this window.
+async fn discover_session_via_status(tmux: &dyn TerminalManager, wid: &WindowId) -> Option<String> {
+    let window_id = &wid.0;
+
+    // Verify the agent is actually running in the pane.
+    // If a shell (zsh/bash) is active, /status would be interpreted as a
+    // file path lookup ("zsh: 没有那个文件或目录: /status") and session
+    // discovery returns garbage — silently skip.
+    if let Ok(info) = tmux.find_window(wid).await
+        && is_shell_process(&info.current_command)
+    {
+        tracing::debug!(
+            "discover_session_via_status({window_id}): pane running {}, skipping /status",
+            info.current_command,
+        );
+        return None;
+    }
+
+    // Capture baseline pane content before sending /status.
+    let baseline_raw = tmux.capture_pane(wid).await.ok()?;
+    let baseline = strip_ansi(&baseline_raw);
+
+    // Send /status to the agent
+    tmux.send_line(wid, "/status").await.ok()?;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+
+    // Accept only a status line newly rendered by this command.
+    let captured_raw = tmux.capture_pane(wid).await.ok().unwrap_or_default();
+    let captured = strip_ansi(&captured_raw);
+    let mut sid = session_id_from_status_capture(&baseline, &captured);
+    let codex_status = has_codex_status_tabs(&captured);
+    if codex_status && !has_codex_status_tabs(&baseline) {
+        for _ in 0..2 {
+            if sid.is_some() || tmux.send_key(wid, "Right").await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let Ok(pane) = tmux.capture_pane(wid).await else {
+                break;
+            };
+            let pane = strip_ansi(&pane);
+            if !has_codex_status_tabs(&pane) {
+                break;
+            }
+            sid = session_id_from_status_capture(&baseline, &pane);
+        }
+    }
+
+    // Dismiss /status modal — send Escape, then verify it closed.
+    // Retry once if the modal is still visible (but don't send more
+    // than 2 total — extra Escapes trigger Claude Code's "rewind" prompt).
+    tmux.send_key(wid, "Escape").await.ok();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let pane = tmux.capture_pane(wid).await.unwrap_or_default();
+        let pane = strip_ansi(&pane);
+        let still_open = if codex_status {
+            has_codex_status_tabs(&pane)
+        } else {
+            let lower = pane.to_lowercase();
+            lower.contains("session id") || lower.contains("/status")
+        };
+        if still_open {
+            tmux.send_key(wid, "Escape").await.ok();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    if sid.is_some() {
+        tracing::info!("Found session {:?} for window {window_id} via /status", sid);
+    } else {
+        tracing::debug!("/status session discovery returned no match for window {window_id}");
+    }
+
+    sid
+}
+
 impl Server {
     /// Generate a short callback context token and store the validation context.
     ///
@@ -1496,7 +1582,7 @@ impl Server {
                     let new_sid: Option<String> =
                         if trimmed == "/clear" && !wid_str_owned.is_empty() {
                             tokio::time::sleep(Duration::from_secs(2)).await;
-                            self.discover_session_via_status(&wid_str_owned).await
+                            discover_session_via_status(self.tmux_mgr.as_ref(), &wid).await
                         } else {
                             None
                         };
@@ -2271,62 +2357,8 @@ impl Server {
                     .cloned()
                     .unwrap_or_else(|| self.config.agent_registry.default().clone());
 
-                // Session discovery via /status command — most reliable source.
-                let mut discovered_sid: Option<String> = if agent.supports_sessions() {
-                    // If a shell is running instead of the agent (e.g. Claude
-                    // quit or crashed), sending /status would be interpreted as
-                    // a file path lookup — skip session discovery.
-                    if is_shell_process(&win_info.current_command) {
-                        tracing::info!(
-                            "[rebind] window {} running shell '{}', skipping /status session discovery",
-                            window_id_str,
-                            win_info.current_command,
-                        );
-                        None
-                    } else {
-                        // Capture current pane content first (for baseline).
-                        // strip_ansi is required: capture_pane uses -e (preserve ANSI), so the raw
-                        // output contains escape codes that break UUID regex matching.
-                        let baseline_raw = self
-                            .tmux_mgr
-                            .capture_pane(&window_id)
-                            .await
-                            .ok()
-                            .unwrap_or_default();
-                        let baseline = strip_ansi(&baseline_raw);
-
-                        // Send /status to the running agent.
-                        self.tmux_mgr.send_line(&window_id, "/status").await.ok();
-                        tokio::time::sleep(Duration::from_millis(2000)).await;
-
-                        // Accept only a status line newly rendered by this command.
-                        let captured_raw = self
-                            .tmux_mgr
-                            .capture_pane(&window_id)
-                            .await
-                            .ok()
-                            .unwrap_or_default();
-                        let captured = strip_ansi(&captured_raw);
-                        let sid = session_id_from_status_capture(&baseline, &captured);
-
-                        // Dismiss /status modal — send Escape, verify, retry once
-                        self.tmux_mgr.send_key(&window_id, "Escape").await.ok();
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        {
-                            let pane = self
-                                .tmux_mgr
-                                .capture_pane(&window_id)
-                                .await
-                                .unwrap_or_default();
-                            let lower = strip_ansi(&pane).to_lowercase();
-                            if lower.contains("session id") || lower.contains("/status") {
-                                self.tmux_mgr.send_key(&window_id, "Escape").await.ok();
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                            }
-                        }
-
-                        sid
-                    } // end of `else` (agent is running, proceed with /status)
+                let mut discovered_sid = if agent.supports_sessions() {
+                    discover_session_via_status(self.tmux_mgr.as_ref(), &window_id).await
                 } else {
                     None
                 };
@@ -4285,74 +4317,6 @@ impl Server {
         true
     }
 
-    /// Actively discover the session_id by sending `/status` to the agent
-    /// in the given window and parsing the Session ID from the response.
-    ///
-    /// This is more reliable than polling session_map.json (SessionStart hook),
-    /// because it queries the running agent directly on demand.
-    async fn discover_session_via_status(&self, window_id: &str) -> Option<String> {
-        let wid = WindowId(window_id.to_string());
-
-        // Verify the agent is actually running in the pane.
-        // If a shell (zsh/bash) is active, /status would be interpreted as a
-        // file path lookup ("zsh: 没有那个文件或目录: /status") and session
-        // discovery returns garbage — silently skip.
-        if let Ok(info) = self.tmux_mgr.find_window(&wid).await
-            && is_shell_process(&info.current_command)
-        {
-            tracing::debug!(
-                "discover_session_via_status({window_id}): pane running {}, skipping /status",
-                info.current_command,
-            );
-            return None;
-        }
-
-        // Capture baseline pane content before sending /status.
-        let baseline_raw = self
-            .tmux_mgr
-            .capture_pane(&wid)
-            .await
-            .ok()
-            .unwrap_or_default();
-        let baseline = strip_ansi(&baseline_raw);
-
-        // Send /status to the agent
-        self.tmux_mgr.send_line(&wid, "/status").await.ok();
-        tokio::time::sleep(Duration::from_millis(2000)).await;
-
-        // Accept only a status line newly rendered by this command.
-        let captured_raw = self
-            .tmux_mgr
-            .capture_pane(&wid)
-            .await
-            .ok()
-            .unwrap_or_default();
-        let captured = strip_ansi(&captured_raw);
-        let sid = session_id_from_status_capture(&baseline, &captured);
-
-        // Dismiss /status modal — send Escape, then verify it closed.
-        // Retry once if the modal is still visible (but don't send more
-        // than 2 total — extra Escapes trigger Claude Code's "rewind" prompt).
-        self.tmux_mgr.send_key(&wid, "Escape").await.ok();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        {
-            let pane = self.tmux_mgr.capture_pane(&wid).await.unwrap_or_default();
-            let lower = strip_ansi(&pane).to_lowercase();
-            if lower.contains("session id") || lower.contains("/status") {
-                self.tmux_mgr.send_key(&wid, "Escape").await.ok();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-
-        if sid.is_some() {
-            tracing::info!("Found session {:?} for window {window_id} via /status", sid);
-        } else {
-            tracing::debug!("/status session discovery returned no match for window {window_id}");
-        }
-
-        sid
-    }
-
     /// After starting an agent in a new window, wait for the session_id to be
     /// registered by actively polling all available discovery methods until
     /// timeout — /status for Claude, PID/lsof for Copilot/Codex, and
@@ -4426,6 +4390,7 @@ impl Server {
         // session_map is populated by the SessionStart hook but may lag.
         // /status queries the running agent directly and always returns
         // the current session_id.
+        let wid = WindowId(window_id.to_string());
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -4433,7 +4398,7 @@ impl Server {
                 break;
             }
 
-            if let Some(sid) = self.discover_session_via_status(window_id).await {
+            if let Some(sid) = discover_session_via_status(self.tmux_mgr.as_ref(), &wid).await {
                 return Some(sid);
             }
 
@@ -7339,6 +7304,20 @@ mod tests {
                 Some(id)
             );
         }
+    }
+
+    #[test]
+    fn test_tabbed_codex_status_requires_the_modal_header_and_tabs() {
+        let header = "  >_ Session status                       v0.178.0";
+        let tabs = "   Overview   Configuration   Session";
+        let overview = format!("{header}\n\n{tabs}\n\n  Model: GPT-6.2-Sol");
+        let session =
+            format!("{header}\n\n{tabs}\n\n  Session: 01a12a4f-fafd-7903-abbf-7ee6d5d3bcbc");
+
+        assert!(has_codex_status_tabs(&overview));
+        assert!(has_codex_status_tabs(&session));
+        assert!(!has_codex_status_tabs(header));
+        assert!(!has_codex_status_tabs(tabs));
     }
 
     #[test]
