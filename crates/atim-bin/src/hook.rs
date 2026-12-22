@@ -69,9 +69,19 @@ fn get_tmux_window_id() -> Result<String, Box<dyn std::error::Error>> {
     // psmux ships a `tmux` alias on Windows, so "tmux" works on both
     // platforms. ATIM_TMUX_BINARY overrides for custom installs.
     let binary = std::env::var("ATIM_TMUX_BINARY").unwrap_or_else(|_| "tmux".to_string());
-    let output = std::process::Command::new(&binary)
-        .args(["display-message", "-p", "#{window_id}"])
-        .output()?;
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.args(["display-message", "-p"]);
+    // Target the pane the hook is running in. Without -t, tmux resolves the
+    // window against the active client's current window, which is a different
+    // window whenever the session has more than one — /clear would then bind
+    // the new session to the wrong window.
+    if let Ok(pane) = std::env::var("TMUX_PANE")
+        && !pane.is_empty()
+    {
+        cmd.args(["-t", &pane]);
+    }
+    cmd.arg("#{window_id}");
+    let output = cmd.output()?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -144,6 +154,7 @@ fn install_hook() {
 
     match &binary_path {
         Some(path) => {
+            // Legacy script location, kept for setups that point settings at it.
             let script = format!("#!/bin/sh\nexec {} hook\n", path.display());
             if std::fs::write(&hook_path, &script).is_err() {
                 eprintln!("Could not write hook script to {:?}", hook_path);
@@ -155,7 +166,18 @@ fn install_hook() {
                 let _ =
                     std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755));
             }
-            println!("Hook installed at {:?}", hook_path);
+            println!("Hook script installed at {:?}", hook_path);
+
+            // Claude Code reads hooks from ~/.claude/settings.json — register
+            // the SessionStart hook there so /clear and resume fire it.
+            match register_claude_session_hook(path) {
+                Ok(true) => println!("SessionStart hook registered in Claude settings"),
+                Ok(false) => println!("SessionStart hook already registered in Claude settings"),
+                Err(e) => {
+                    eprintln!("Could not register the SessionStart hook in Claude settings: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         None => {
             eprintln!("Could not determine binary path");
@@ -164,9 +186,112 @@ fn install_hook() {
     }
 }
 
+/// Add `{"type":"command","command":"<atim> hook"}` to
+/// `hooks.SessionStart` in Claude Code's settings.json without touching the
+/// rest of the file. Returns whether an entry was added.
+fn register_claude_session_hook(exe: &std::path::Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let settings_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| home::home_dir().map(|h| h.join(".claude")))
+        .ok_or("cannot determine Claude config directory")?;
+    register_hook_in_settings(&settings_dir.join("settings.json"), exe)
+}
+
+/// Add the SessionStart hook entry to the settings file at `path`.
+fn register_hook_in_settings(
+    path: &std::path::Path,
+    exe: &std::path::Path,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut root: serde_json::Value = if path.exists() {
+        serde_json::from_str(&std::fs::read_to_string(path)?)?
+    } else {
+        serde_json::json!({})
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or("settings.json root is not an object")?;
+    if !obj.contains_key("hooks") {
+        obj.insert("hooks".into(), serde_json::json!({}));
+    }
+    let hooks = obj
+        .get_mut("hooks")
+        .and_then(|v| v.as_object_mut())
+        .ok_or("settings.json hooks is not an object")?;
+    if !hooks.contains_key("SessionStart") {
+        hooks.insert("SessionStart".into(), serde_json::json!([]));
+    }
+    let list = hooks
+        .get_mut("SessionStart")
+        .and_then(|v| v.as_array_mut())
+        .ok_or("settings.json hooks.SessionStart is not an array")?;
+
+    let command = format!("'{}' hook", exe.display());
+    let already = list.iter().any(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .is_some_and(|hs| {
+                hs.iter().any(|h| {
+                    h.get("command").and_then(|c| c.as_str()).is_some_and(|c| {
+                        c == command || (c.ends_with(" hook") && c.contains("atim"))
+                    })
+                })
+            })
+    });
+    if already {
+        return Ok(false);
+    }
+
+    list.push(serde_json::json!({
+        "hooks": [{ "type": "command", "command": command }]
+    }));
+    let serialized = serde_json::to_string_pretty(&root)?;
+    atomic_write_text(path, &serialized)?;
+    Ok(true)
+}
+
+fn atomic_write_text(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
 fn config_dir() -> Option<PathBuf> {
     std::env::var("XDG_CONFIG_HOME")
         .ok()
         .map(PathBuf::from)
         .or_else(|| home::home_dir().map(|h| h.join(".config")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_register_hook_in_settings_adds_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("atim-hook-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"env":{"X":"1"},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"x"}]}]}}"#,
+        )
+        .unwrap();
+        let exe = std::path::Path::new("/home/me/.local/bin/atim");
+        assert!(register_hook_in_settings(&path, exe).unwrap());
+
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["env"]["X"], "1");
+        assert!(v["hooks"]["PreToolUse"].is_array());
+        assert_eq!(
+            v["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "'/home/me/.local/bin/atim' hook"
+        );
+
+        // Second run adds nothing.
+        assert!(!register_hook_in_settings(&path, exe).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
