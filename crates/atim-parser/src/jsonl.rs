@@ -158,7 +158,7 @@ impl JsonlParser {
                 }
                 // Text entry before tool_use entries (logical order)
                 let text = full_text.trim().to_string();
-                if !text.is_empty() {
+                if !text.is_empty() && !is_compaction_summary(&text) {
                     entries.push(ParsedEntry {
                         role: role.clone(),
                         text,
@@ -251,6 +251,20 @@ impl JsonlParser {
 
         Ok(entries)
     }
+}
+
+/// Whether an assistant text is an internal compaction summary rather than a
+/// reply that belongs in the chat.
+///
+/// When Claude Code compacts a session it asks the model for an
+/// `<analysis>…<summary>` block. Some models (observed: DeepSeek behind the
+/// cc-switch relay) emit that block as visible text instead of a thinking
+/// block, so it lands in the transcript as a regular assistant message and
+/// would otherwise be forwarded to the IM chat.
+fn is_compaction_summary(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with("<analysis>")
+        || (text.starts_with("<summary>") && text.ends_with("</summary>"))
 }
 
 /// Generate a one-line summary of a tool_use block for display.
@@ -571,6 +585,29 @@ mod tests {
         let entries = parse_line(line).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text, "Response text");
+        assert_eq!(entries[0].content_type, ContentType::Text);
+    }
+
+    #[test]
+    fn test_assistant_compaction_summary_skipped() {
+        // Claude Code's compaction prompt asks for `<analysis>` + `<summary>`.
+        // Some models emit that as visible text (thinking_tokens = 0), which
+        // used to be forwarded to the chat as a regular reply.
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "<analysis>\nLet's reconstruct the conversation.\n</analysis>\n<summary>\n1. Primary Request and Intent\n</summary>"}]}, "type": "assistant"}"#;
+        assert!(parse_line(line).unwrap().is_empty());
+
+        // A bare summary block is equally internal.
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "<summary>\nOnly the summary\n</summary>"}]}, "type": "assistant"}"#;
+        assert!(parse_line(line).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_assistant_text_mentioning_analysis_tag_kept() {
+        // Only a leading tag marks a compaction summary; prose that merely
+        // mentions the tags is a normal reply.
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "The `<analysis>` tag wraps the reasoning."}]}, "type": "assistant"}"#;
+        let entries = parse_line(line).unwrap();
+        assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].content_type, ContentType::Text);
     }
 
