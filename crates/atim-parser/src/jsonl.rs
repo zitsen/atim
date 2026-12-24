@@ -120,8 +120,11 @@ impl JsonlParser {
                         match block.get("type").and_then(|v| v.as_str()) {
                             Some("text") => {
                                 if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                                    full_text.push_str(t);
-                                    full_text.push('\n');
+                                    let t = strip_reasoning_text(t);
+                                    if !t.trim().is_empty() {
+                                        full_text.push_str(t.trim());
+                                        full_text.push('\n');
+                                    }
                                 }
                             }
                             Some("thinking") => {}
@@ -265,6 +268,66 @@ fn is_compaction_summary(text: &str) -> bool {
     let text = text.trim();
     text.starts_with("<analysis>")
         || (text.starts_with("<summary>") && text.ends_with("</summary>"))
+}
+
+/// Reasoning tags some models (observed: DeepSeek behind the cc-switch relay)
+/// emit inside the response text instead of using a thinking block.
+///
+/// Observed shapes: the reasoning is the prefix of a text block, opened by
+/// `<thinking>` (or a malformed `<thinking` without its `>`), and closed by
+/// `</thinking>` or the truncated `</think>` — sometimes doubled. Whatever
+/// follows the closing tag is the model's actual reply. A block that opens
+/// reasoning but never closes it is entirely reasoning and is dropped. A
+/// block that starts with a closing tag is the tail of reasoning opened in
+/// an earlier block.
+fn strip_reasoning_text(text: &str) -> &str {
+    let mut current = text.trim_start();
+    loop {
+        if let Some(rest) = strip_open_tag(current) {
+            // Reasoning runs to the first closing tag; without one the whole
+            // block is reasoning.
+            let Some(reply) = after_closing_tag(rest) else {
+                return "";
+            };
+            current = reply.trim_start();
+            continue;
+        }
+        if current.starts_with("</think") {
+            // Tail of reasoning opened in an earlier block.
+            let Some(reply) = after_closing_tag(current) else {
+                return current;
+            };
+            current = reply.trim_start();
+            continue;
+        }
+        return current;
+    }
+}
+
+fn strip_open_tag(text: &str) -> Option<&str> {
+    text.strip_prefix("<thinking>")
+        .or_else(|| text.strip_prefix("<thinking"))
+        .or_else(|| text.strip_prefix("<think>"))
+        .or_else(|| text.strip_prefix("<think"))
+}
+
+/// Text after the first closing tag (repeated closing tags are skipped).
+/// `None` when no closing tag is present.
+fn after_closing_tag(text: &str) -> Option<&str> {
+    let end = text
+        .find("</thinking>")
+        .map(|p| p + "</thinking>".len())
+        .into_iter()
+        .chain(text.find("</think>").map(|p| p + "</think>".len()))
+        .min()?;
+    let mut rest = &text[end..];
+    while let Some(r) = rest
+        .strip_prefix("</thinking>")
+        .or_else(|| rest.strip_prefix("</think>"))
+    {
+        rest = r.trim_start();
+    }
+    Some(rest)
 }
 
 /// Generate a one-line summary of a tool_use block for display.
@@ -609,6 +672,52 @@ mod tests {
         let entries = parse_line(line).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].content_type, ContentType::Text);
+    }
+
+    #[test]
+    fn test_assistant_thinking_tagged_reasoning_stripped() {
+        // Reasoning wrapped in `<thinking>…</thinking>` as visible text: keep
+        // only the reply that follows the closing tag.
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "<thinking>Let me check the build.</thinking>\nBUILD OK. Now run the tests."}]}, "type": "assistant"}"#;
+        let entries = parse_line(line).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "BUILD OK. Now run the tests.");
+
+        // Pure reasoning with no reply is dropped entirely.
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "<thinking>GitLab 500 on jobs listing. Retry.</thinking>"}]}, "type": "assistant"}"#;
+        assert!(parse_line(line).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_assistant_malformed_thinking_tags_stripped() {
+        // Observed shapes: opening `<thinking` without `>`, truncated closer
+        // `</think>`, and doubled closing tags.
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "<thinkingState verified.\nLet me rerun.</think>Discussions resolved correctly."}]}, "type": "assistant"}"#;
+        let entries = parse_line(line).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "Discussions resolved correctly.");
+
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "<thinking>*reasoning*</thinking></thinking>"}]}, "type": "assistant"}"#;
+        assert!(parse_line(line).unwrap().is_empty());
+
+        // A block that only closes reasoning opened in an earlier block.
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "</thinking>"}]}, "type": "assistant"}"#;
+        assert!(parse_line(line).unwrap().is_empty());
+
+        // Reasoning that never closes: the whole block is reasoning.
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "<thinkingStill thinking, no close."}]}, "type": "assistant"}"#;
+        assert!(parse_line(line).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_assistant_reply_mentioning_thinking_tag_kept() {
+        let line = r#"{"message": {"role": "assistant", "content": [{"type": "text", "text": "The `<thinking>` tag wraps reasoning in prose."}]}, "type": "assistant"}"#;
+        let entries = parse_line(line).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].text,
+            "The `<thinking>` tag wraps reasoning in prose."
+        );
     }
 
     #[test]
