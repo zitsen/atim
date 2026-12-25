@@ -313,6 +313,25 @@ async fn main() -> anyhow::Result<()> {
     // 4c. Sync hook output — consume session_map.json
     let hook_map = state_mgr.consume_hook_session_map().await?;
     for (window_id, session_id) in &hook_map {
+        // The SessionStart hook fires for every Claude session on the host,
+        // including sessions outside tmux. Do not rebind an existing window to
+        // a session whose transcript lives in a different directory.
+        if let Some(wb) = runtime.window_bindings.get(window_id)
+            && !wb.cwd.is_empty()
+            && let Some(path) = atim_monitor::monitor::resolve_jsonl(session_id).await
+            && let Some(dir) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+            && !server::session_matches_window_dir(dir, &wb.cwd, None)
+        {
+            tracing::warn!(
+                "[startup] Ignoring hook session map entry {window_id} → {session_id}: project '{dir}' does not match window '{}' ({})",
+                wb.window_name,
+                wb.cwd
+            );
+            continue;
+        }
         // Update or create window binding for this window_id
         runtime
             .window_bindings

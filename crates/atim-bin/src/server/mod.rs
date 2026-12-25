@@ -88,6 +88,37 @@ const TOOL_USE_MSG_CAP: usize = 4096;
 /// the ConPTY-based `WindowsTerminalManager`.
 pub type TerminalMgr = Arc<dyn TerminalManager>;
 
+/// Claude Code's project directory slug for a working directory: the path
+/// with each `/` replaced by `-` (e.g. `/home/u/code/tsdb` →
+/// `-home-u-code-tsdb`).
+fn cwd_slug(cwd: &str) -> String {
+    cwd.trim_end_matches('/')
+        .split('/')
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Whether a Claude project directory slug matches the window's directory.
+///
+/// Accepts the recorded window cwd (raw or canonicalized) or the pane's
+/// current directory: a window may have moved to another checkout since the
+/// binding was recorded.
+pub(crate) fn session_matches_window_dir(
+    project_dir: &str,
+    window_cwd: &str,
+    pane_cwd: Option<&str>,
+) -> bool {
+    if project_dir == cwd_slug(window_cwd) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(window_cwd)
+        && project_dir == cwd_slug(&canon.to_string_lossy())
+    {
+        return true;
+    }
+    pane_cwd.is_some_and(|p| !p.is_empty() && project_dir == cwd_slug(p))
+}
+
 /// Callback context stored for each inline-keyboard token:
 /// (user_id, thread_id, created_at). Created_at enables stale-token cleanup.
 type CallbackCtx = (i64, i64, std::time::Instant);
@@ -1112,6 +1143,19 @@ impl Server {
         let mut rt = self.state_mgr.load_runtime().await?;
         let mut synced = 0;
         for (window_id, session_id) in &session_map {
+            // The SessionStart hook fires for every Claude session on the
+            // host, including sessions outside tmux. Only rebind a window when
+            // the session's transcript lives in the window's directory.
+            if let Some(wb) = rt.window_bindings.get(window_id)
+                && !self.session_belongs_to_window(wb, session_id).await
+            {
+                tracing::warn!(
+                    "[pipe] Ignoring session map entry {window_id} → {session_id}: session does not belong to window '{}' ({})",
+                    wb.window_name,
+                    wb.cwd,
+                );
+                continue;
+            }
             // Find window_binding by window_id
             if let Some(wb) = rt.window_bindings.get_mut(window_id) {
                 // Only assign session_ids for agents that support
@@ -1170,6 +1214,36 @@ impl Server {
         tracing::info!("[pipe] SessionMapChanged: synced {synced} entries");
         self.state_mgr.save_runtime_locked(_rt_guard, &rt).await?;
         Ok(())
+    }
+
+    /// Whether the session's transcript belongs to the window's directory.
+    ///
+    /// Claude transcripts live under `~/.claude/projects/<slug-of-cwd>/`. The
+    /// SessionStart hook runs for every Claude session on the host, so a
+    /// mapping can name a window that is not the session's own (e.g. an SDK
+    /// worker started outside tmux). When the project directory cannot be
+    /// determined (OpenCode, a transcript not yet written) the mapping is
+    /// accepted as before.
+    async fn session_belongs_to_window(&self, wb: &WindowBinding, session_id: &str) -> bool {
+        if wb.cwd.is_empty() {
+            return true;
+        }
+        let Some(path) = resolve_jsonl(session_id).await else {
+            return true;
+        };
+        let Some(project_dir) = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        else {
+            return true;
+        };
+        let pane_cwd = self
+            .tmux_mgr
+            .pane_cwd(&WindowId(wb.window_id.clone()))
+            .await
+            .ok();
+        session_matches_window_dir(project_dir, &wb.cwd, pane_cwd.as_deref())
     }
 
     /// Handle `/send <path>`: deliver a local file into the IM chat.
@@ -7223,6 +7297,37 @@ mod tests {
     use super::*;
     use atim_core::card::{ActionLayout, CardElement};
     use std::collections::HashMap;
+
+    #[test]
+    fn test_session_matches_window_dir() {
+        assert_eq!(cwd_slug("/home/dev/code/tsdb"), "-home-dev-code-tsdb");
+        assert_eq!(cwd_slug("/home/dev/code/tsdb/"), "-home-dev-code-tsdb");
+
+        // The window's own project directory matches.
+        assert!(session_matches_window_dir(
+            "-home-dev-code-tsdb",
+            "/home/dev/code/tsdb",
+            None
+        ));
+        // An SDK worker from another checkout does not.
+        assert!(!session_matches_window_dir(
+            "-home-dev-opt-apse-releases-656263f",
+            "/home/dev/code/tsdb",
+            None
+        ));
+        // A window that moved to a new checkout accepts the pane's directory.
+        assert!(session_matches_window_dir(
+            "-home-x-newdir",
+            "/home/x/old",
+            Some("/home/x/newdir")
+        ));
+        // An empty pane path is ignored.
+        assert!(!session_matches_window_dir(
+            "-home-x-other",
+            "/home/x/old",
+            Some("")
+        ));
+    }
 
     #[test]
     fn test_expand_send_path_expands_home_only_at_the_front() {
