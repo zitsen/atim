@@ -49,7 +49,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("invalid session_id format: {session_id}").into());
     }
 
-    let window_id = get_tmux_window_id()?;
+    // Only sessions running inside a tmux pane map to an atim window. The hook
+    // is registered globally, so it also fires for sessions launched outside
+    // tmux (for example SDK workers spawned by an orchestrator); those have
+    // no window and must not write a mapping.
+    let session_cwd = payload.get("cwd").and_then(|v| v.as_str());
+    let Some(window_id) = get_tmux_window_id(session_cwd)? else {
+        return Ok(());
+    };
 
     let map_path = session_map_path();
     let mut map: HashMap<String, String> = if map_path.exists() {
@@ -65,7 +72,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn get_tmux_window_id() -> Result<String, Box<dyn std::error::Error>> {
+/// Resolve the tmux window this hook runs in, or `None` when the session is
+/// not inside a tmux pane, the pane cannot be queried, or its directory does
+/// not match the session's cwd.
+///
+/// Without a pane target, `tmux display-message` answers for the active
+/// client's window — so a session outside tmux would be mapped onto whatever
+/// window happens to be focused. Target `$TMUX_PANE` and verify the pane's
+/// path against the session cwd before trusting the window id.
+fn get_tmux_window_id(
+    session_cwd: Option<&str>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let pane = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty());
+    let in_tmux = pane.is_some()
+        || std::env::var("TMUX")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+    if !in_tmux {
+        return Ok(None);
+    }
+
     // psmux ships a `tmux` alias on Windows, so "tmux" works on both
     // platforms. ATIM_TMUX_BINARY overrides for custom installs.
     let binary = std::env::var("ATIM_TMUX_BINARY").unwrap_or_else(|_| "tmux".to_string());
@@ -75,21 +101,42 @@ fn get_tmux_window_id() -> Result<String, Box<dyn std::error::Error>> {
     // window against the active client's current window, which is a different
     // window whenever the session has more than one — /clear would then bind
     // the new session to the wrong window.
-    if let Ok(pane) = std::env::var("TMUX_PANE")
-        && !pane.is_empty()
-    {
-        cmd.args(["-t", &pane]);
+    if let Some(pane) = &pane {
+        cmd.args(["-t", pane]);
     }
-    cmd.arg("#{window_id}");
+    cmd.arg("#{window_id}\t#{pane_current_path}");
     let output = cmd.output()?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         eprintln!("warning: not in tmux? {stderr}");
-        return Ok("unknown".into());
+        return Ok(None);
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = stdout.trim();
+    let (window_id, pane_path) = stdout.split_once('\t').unwrap_or((stdout, ""));
+    if window_id.is_empty() || window_id == "unknown" {
+        return Ok(None);
+    }
+
+    // A pane whose directory differs from the session's cwd means the tmux
+    // environment was inherited by a process running elsewhere (e.g. an
+    // orchestrator started from a tmux window) — do not bind that window.
+    if let (Some(cwd), false) = (session_cwd, pane_path.is_empty())
+        && !same_dir(cwd, pane_path)
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(window_id.to_string()))
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 fn session_map_path() -> PathBuf {
