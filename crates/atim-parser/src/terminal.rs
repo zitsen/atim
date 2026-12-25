@@ -130,7 +130,7 @@ mod tests {
 ──────────────────────────────────────────────────────────────
 ❯\u{a0}
 ──────────────────────────────────────────────────────────────
-  huolinhe@host:/home/huolinhe/code/workspace
+  dev@host:/home/dev/code/workspace
   ⏵⏵ bypass permissions on (shift+tab to cycle)";
         assert_eq!(TerminalParser::input_area_is_empty(pane), Some(true));
     }
@@ -143,7 +143,7 @@ mod tests {
 ──────────────────────────────────────────────────────────────
 ❯ https://project.feishu.cn/taosdata_td/feature/detail/7117102738 继续review
 ──────────────────────────────────────────────────────────────
-  huolinhe@host:/home/huolinhe/code/workspace";
+  dev@host:/home/dev/code/workspace";
         assert_eq!(TerminalParser::input_area_is_empty(pane), Some(false));
     }
 
