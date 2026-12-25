@@ -88,7 +88,10 @@ fn get_tmux_window_id(
         || std::env::var("TMUX")
             .map(|v| !v.is_empty())
             .unwrap_or(false);
-    if !in_tmux {
+    // On unix, neither variable set means the session is not inside a tmux
+    // pane (e.g. an SDK worker launched by an orchestrator). On Windows psmux
+    // may not export them, so fall through to the pane-path check below.
+    if !in_tmux && cfg!(unix) {
         return Ok(None);
     }
 
